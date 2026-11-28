@@ -19,9 +19,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
-          node-version: 22
+          node-version-file: .nvmrc
 
       - name: Install Rust stable with Android targets
         uses: dtolnay/rust-toolchain@stable
@@ -63,7 +63,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.get_tag.outputs.tag }}
-          name: 'Quick Authenticator ${{ steps.get_tag.outputs.tag }}'
+          name: 'Quick Auth ${{ steps.get_tag.outputs.tag }}'
           body: 'See the assets below to download for your platform.'
           draft: true
           prerelease: false

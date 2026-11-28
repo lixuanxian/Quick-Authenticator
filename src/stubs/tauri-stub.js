@@ -3,5 +3,4 @@
 export default {};
 export const invoke = () => {};
 export const writeText = () => {};
-export const load = () => {};
 export const getCurrentWindow = () => ({});

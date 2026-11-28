@@ -1,9 +1,9 @@
 // ── Tauri Backend (Windows / Android) ─────────────────────────────────────────
 // OTP logic is shared with web-backend.js (single JS implementation).
-// This file only handles Tauri-specific APIs: storage (plugin-store), clipboard, window controls.
+// This file handles Tauri-specific storage, clipboard and window controls.
 
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { load } from "@tauri-apps/plugin-store";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 // ── Shared OTP functions (from web-backend.js) ──────────────────────────────
@@ -13,23 +13,26 @@ export {
 } from './web-backend.js';
 
 // ── Storage (tauri-plugin-store) ─────────────────────────────────────────────
-let store;
-
-export async function initStore() {
-  store = await load("accounts.json", { autoSave: true });
+export async function readAccountData() {
+  const stamp = await invoke("read_account_data");
+  if (stamp === null) return { stamp, data: null };
+  const document = JSON.parse(stamp);
+  if (!document || typeof document !== "object" || Array.isArray(document)) {
+    throw new Error("Invalid local account file.");
+  }
+  return { stamp, data: document.accounts ?? null, document };
 }
 
-export async function getAccounts() {
-  return (await store.get("accounts")) || [];
-}
-
-export async function saveAccounts(accounts) {
-  await store.set("accounts", accounts);
+export async function writeAccountData(data, { stamp, document }) {
+  await invoke("write_account_data", {
+    expected: stamp,
+    contents: JSON.stringify({ ...document, accounts: data }),
+  });
 }
 
 // ── Clipboard ────────────────────────────────────────────────────────────────
 export async function copyText(text) {
-  await writeText(text);
+  await writeText(await text);
 }
 
 // ── Window controls (desktop only) ───────────────────────────────────────────

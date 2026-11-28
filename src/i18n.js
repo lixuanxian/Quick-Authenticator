@@ -1,10 +1,11 @@
 // ── Internationalization ─────────────────────────────────────────────────────
 // Lightweight i18n module for zh-CN / en-US dual language support.
+import { uiStrings } from "./ui-strings.js";
 
 const LANG_STORAGE_KEY = "totp_authenticator_lang";
 
 const zh = {
-  "app.name": "快捷验证器",
+  "app.name": "Quick Auth",
 
   // ── Home ──
   "nav.otp": "动态码 (OTP)",
@@ -26,15 +27,14 @@ const zh = {
   // ── Form ──
   "form.title.add": "添加账户",
   "form.title.edit": "编辑账户",
-  "tab.scan": "扫描",
   "tab.manual": "手动输入",
-  "tab.url": "URL 导入",
+  "tab.url": "设置链接",
   "label.type": "类型",
   "type.totp": "TOTP (时间)",
   "type.hotp": "HOTP (计数器)",
   "label.name": "账户名称 *",
-  "label.issuer": "发行方",
-  "issuer.placeholder": "或输入其他发行方…",
+  "label.issuer": "服务名称（选填）",
+  "issuer.placeholder": "例如 GitHub",
   "label.secret": "密钥 (Base32) *",
   "gen.secret": "生成随机密钥",
   "label.algo": "算法",
@@ -47,15 +47,13 @@ const zh = {
   "btn.submit.add": "添加账户",
   "btn.submit.edit": "保存修改",
   "btn.scan": "扫描二维码",
-  "btn.upload.image": "上传二维码图片",
+  "btn.upload.image": "选择二维码图片",
   "btn.scan.screen": "扫描屏幕二维码",
-  "scan.hint": "通过摄像头、图片或屏幕截图识别二维码",
-  "scan.hint.mobile": "通过摄像头或图片识别二维码",
   "alert.no.qr.found": "未在图片中找到二维码",
   "alert.no.qr.screen": "未在屏幕中找到二维码",
   "alert.screen.failed": "屏幕捕获失败：",
   "alert.image.failed": "图片识别失败：",
-  "label.uri": "otpauth URI",
+  "label.uri": "验证器设置链接",
   "uri.placeholder": "otpauth://totp/LABEL?secret=SECRET&issuer=ISSUER\n或 oktaverify:// / duo:// / otpauth-migration://...",
   "uri.hint": "支持 otpauth:// / oktaverify:// / duo:// / Google Authenticator 导出链接",
   "btn.import": "解析并导入",
@@ -77,11 +75,11 @@ const zh = {
   "alert.import.failed": "Google Authenticator 导入失败：",
   "alert.unsupported.qr": "不支持的二维码格式。\n\n支持：otpauth://、oktaverify://、duo://、Google Authenticator 导出",
   "alert.camera.failed": "无法启动摄像头：",
-  "alert.camera.denied": "摄像头权限被拒绝，请在系统设置中允许本应用使用摄像头后重试。",
+  "alert.camera.denied": "请在浏览器或系统设置中允许使用摄像头，也可以选择二维码图片导入。",
 
   // ── QR Modal ──
   "modal.scan.title": "扫描二维码",
-  "modal.scan.hint": "将摄像头对准 otpauth:// 二维码",
+  "modal.scan.hint": "将验证器设置二维码对准取景框中央。",
   "modal.export.qr": "导出二维码",
   "modal.export.migration": "导出到 Google Authenticator",
   "modal.export.select": "选择要导出的账户",
@@ -96,10 +94,10 @@ const zh = {
   "alert.qr.failed": "生成二维码失败：",
 
   // ── Passkeys ──
-  "passkey.empty.title": "还没有 Passkey",
+  "passkey.empty.title": "还没有通行密钥",
   "passkey.empty.sub": "点击右上角 + 添加您的第一个 Passkey",
   "passkey.add.title": "添加 Passkey",
-  "passkey.add.btn": "添加 Passkey",
+  "passkey.add.btn": "添加通行密钥",
   "label.rpid": "域名 (RP ID) *",
   "label.rpname": "服务名称",
   "label.username": "用户名 *",
@@ -216,7 +214,7 @@ const zh = {
 };
 
 const en = {
-  "app.name": "Quick Authenticator",
+  "app.name": "Quick Auth",
 
   // ── Home ──
   "nav.otp": "OTP",
@@ -238,15 +236,14 @@ const en = {
   // ── Form ──
   "form.title.add": "Add Account",
   "form.title.edit": "Edit Account",
-  "tab.scan": "Scan",
   "tab.manual": "Manual Entry",
-  "tab.url": "URL Import",
+  "tab.url": "Setup Link",
   "label.type": "Type",
   "type.totp": "TOTP (Time)",
   "type.hotp": "HOTP (Counter)",
   "label.name": "Account Name *",
-  "label.issuer": "Issuer",
-  "issuer.placeholder": "Or enter other issuer...",
+  "label.issuer": "Service name (optional)",
+  "issuer.placeholder": "For example, GitHub",
   "label.secret": "Secret (Base32) *",
   "gen.secret": "Generate random secret",
   "label.algo": "Algorithm",
@@ -259,15 +256,13 @@ const en = {
   "btn.submit.add": "Add Account",
   "btn.submit.edit": "Save Changes",
   "btn.scan": "Scan QR Code",
-  "btn.upload.image": "Upload QR Image",
+  "btn.upload.image": "Choose QR Image",
   "btn.scan.screen": "Scan Screen QR",
-  "scan.hint": "Scan QR codes via camera, image upload, or screen capture",
-  "scan.hint.mobile": "Scan QR codes via camera or image upload",
   "alert.no.qr.found": "No QR code found in image",
   "alert.no.qr.screen": "No QR code found on screen",
   "alert.screen.failed": "Screen capture failed: ",
   "alert.image.failed": "Image scan failed: ",
-  "label.uri": "otpauth URI",
+  "label.uri": "Authenticator setup link",
   "uri.placeholder": "otpauth://totp/LABEL?secret=SECRET&issuer=ISSUER\nor oktaverify:// / duo:// / otpauth-migration://...",
   "uri.hint": "Supports otpauth:// / oktaverify:// / duo:// / Google Authenticator export",
   "btn.import": "Parse & Import",
@@ -289,11 +284,11 @@ const en = {
   "alert.import.failed": "Google Authenticator import failed: ",
   "alert.unsupported.qr": "Unsupported QR code format.\n\nSupported: otpauth://, oktaverify://, duo://, Google Authenticator export",
   "alert.camera.failed": "Could not start camera: ",
-  "alert.camera.denied": "Camera permission denied. Please allow camera access in system settings and try again.",
+  "alert.camera.denied": "Allow camera access in your browser or system settings, or choose a QR image instead.",
 
   // ── QR Modal ──
   "modal.scan.title": "Scan QR Code",
-  "modal.scan.hint": "Point camera at an otpauth:// QR code",
+  "modal.scan.hint": "Center the authenticator setup QR code in the camera preview.",
   "modal.export.qr": "Export QR Code",
   "modal.export.migration": "Export to Google Authenticator",
   "modal.export.select": "Select accounts to export",
@@ -428,14 +423,15 @@ const en = {
   "err.duo.api": (status, detail) => `Duo API error (${status}): ${detail}`,
 };
 
-const translations = { zh, en };
+const translations = { zh: { ...zh, ...uiStrings.zh }, en: { ...en, ...uiStrings.en } };
 let currentLang = "zh";
 
 /**
  * Initialize language from localStorage or browser preference.
  */
 export function initLang() {
-  const saved = localStorage.getItem(LANG_STORAGE_KEY);
+  let saved;
+  try { saved = localStorage.getItem(LANG_STORAGE_KEY); } catch {}
   if (saved && translations[saved]) {
     currentLang = saved;
   }
@@ -448,7 +444,7 @@ export function getLang() {
 
 export function setLang(lang) {
   currentLang = lang;
-  localStorage.setItem(LANG_STORAGE_KEY, lang);
+  try { localStorage.setItem(LANG_STORAGE_KEY, lang); } catch {}
   document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
 }
 

@@ -1,8 +1,13 @@
+mod account_file;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .invoke_handler(tauri::generate_handler![
+            account_file::read_account_data,
+            account_file::write_account_data,
+        ])
         .setup(|app| {
             #[cfg(desktop)]
             {
@@ -13,8 +18,7 @@ pub fn run() {
                     Manager,
                 };
 
-                let show_hide =
-                    MenuItemBuilder::with_id("show_hide", "Show / Hide").build(app)?;
+                let show_hide = MenuItemBuilder::with_id("show_hide", "Show / Hide").build(app)?;
                 let quit = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
                 let menu = MenuBuilder::new(app)
                     .item(&show_hide)
@@ -22,12 +26,11 @@ pub fn run() {
                     .item(&quit)
                     .build()?;
 
-                let tray_icon =
-                    Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?;
+                let tray_icon = Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?;
 
                 TrayIconBuilder::new()
                     .icon(tray_icon)
-                    .tooltip("Quick Authenticator")
+                    .tooltip("Quick Auth")
                     .menu(&menu)
                     .on_menu_event(|app, event| match event.id().as_ref() {
                         "show_hide" => {

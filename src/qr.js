@@ -2,9 +2,6 @@
 // Scanning: jsQR (primary, with preprocessing) + html5-qrcode (camera + fallback)
 // Generation: qrcode — toDataURL
 
-import { Html5Qrcode } from "html5-qrcode";
-import QRCode from "qrcode";
-import jsQR from "jsqr";
 import { isOktaVerifyUri } from "./okta-activate.js";
 import { isDuoUri } from "./duo-activate.js";
 import { isGoogleMigrationUri, buildGoogleMigrationUris } from "./google-migrate.js";
@@ -12,36 +9,46 @@ import { cssVar } from "./i18n.js";
 
 let scanner = null;
 
-export async function startScanner(containerId, { onSuccess, onOkta, onDuo, onGoogleMigration, onUnsupported }) {
-  scanner = new Html5Qrcode(containerId);
+export async function startScanner(containerId, { onSuccess, onOkta, onDuo, onGoogleMigration, onUnsupported }, signal) {
+  const { Html5Qrcode } = await import("html5-qrcode");
+  if (signal?.aborted) return;
+  const instance = new Html5Qrcode(containerId);
+  scanner = instance;
   let handled = false;
-  await scanner.start(
-    { facingMode: "environment" },
-    { fps: 15, qrbox: { width: 280, height: 280 }, aspectRatio: 1.0 },
-    (text) => {
-      if (handled) return;
-      handled = true;
-      stopScanner();
-      if (text.startsWith("otpauth://") && !isOktaVerifyUri(text)) {
-        onSuccess(text);
-      } else if (isOktaVerifyUri(text)) {
-        if (onOkta) onOkta(text);
-      } else if (isDuoUri(text)) {
-        if (onDuo) onDuo(text);
-      } else if (isGoogleMigrationUri(text)) {
-        if (onGoogleMigration) onGoogleMigration(text);
-      } else {
-        if (onUnsupported) onUnsupported(text);
-      }
-    },
-    () => {} // ignore scan failures
-  );
+  try {
+    await instance.start(
+      { facingMode: "environment" },
+      {
+        fps: 15, aspectRatio: 1.0,
+        qrbox(width, height) {
+          const size = Math.min(280, Math.round(Math.min(width, height) * 0.75));
+          return { width: size, height: size };
+        },
+      },
+      (text) => {
+        if (handled || signal?.aborted || scanner !== instance) return;
+        handled = true;
+        stopScanner();
+        if (isOktaVerifyUri(text)) onOkta?.(text);
+        else if (isDuoUri(text)) onDuo?.(text);
+        else if (isGoogleMigrationUri(text)) onGoogleMigration?.(text);
+        else if (text.startsWith("otpauth://")) onSuccess(text);
+        else onUnsupported?.(text);
+      },
+      () => {} // The camera keeps scanning when a frame has no code.
+    );
+    if ((signal?.aborted || scanner !== instance) && instance.isScanning) await instance.stop();
+  } catch (error) {
+    if (scanner === instance) scanner = null;
+    if (!signal?.aborted) throw error;
+  }
 }
 
 export async function stopScanner() {
-  if (scanner) {
-    try { await scanner.stop(); } catch {}
-    scanner = null;
+  const instance = scanner;
+  scanner = null;
+  if (instance?.isScanning) {
+    try { await instance.stop(); } catch {}
   }
 }
 
@@ -69,7 +76,7 @@ async function fileToCanvas(file, maxDim = 0) {
  * Try decoding QR with jsQR on raw ImageData.
  * Applies contrast enhancement and binarization for dense/low-quality codes.
  */
-function tryJsQR(imageData, w, h) {
+function tryJsQR(jsQR, imageData, w, h) {
   const data = imageData.data;
 
   // Attempt 1: original image
@@ -108,23 +115,25 @@ function tryJsQR(imageData, w, h) {
 }
 
 export async function scanFromImage(file) {
+  const { default: jsQR } = await import("jsqr");
   // Strategy: try jsQR at multiple resolutions, then fall back to html5-qrcode.
   const scales = [0, 1200, 800, 1600]; // 0 = original size
   for (const maxDim of scales) {
     try {
       const { ctx, w, h } = await fileToCanvas(file, maxDim);
       const imageData = ctx.getImageData(0, 0, w, h);
-      const result = tryJsQR(imageData, w, h);
+      const result = tryJsQR(jsQR, imageData, w, h);
       if (result) return result;
     } catch {}
   }
 
   // Fallback: html5-qrcode (ZXing)
+  const { Html5Qrcode } = await import("html5-qrcode");
   const tempDiv = document.createElement("div");
-  tempDiv.id = "__qr_scan_temp__";
+  tempDiv.id = "qr-image-" + crypto.randomUUID();
   tempDiv.style.display = "none";
   document.body.appendChild(tempDiv);
-  const qr = new Html5Qrcode("__qr_scan_temp__");
+  const qr = new Html5Qrcode(tempDiv.id);
   try {
     return await qr.scanFile(file, false);
   } finally {
@@ -135,22 +144,26 @@ export async function scanFromImage(file) {
 
 export async function scanFromScreen() {
   const stream = await navigator.mediaDevices.getDisplayMedia({ video: { cursor: "never" } });
-  const track = stream.getVideoTracks()[0];
   const video = document.createElement("video");
   video.srcObject = stream;
   video.muted = true;
-  await video.play();
-  await new Promise(r => setTimeout(r, 300));
   const canvas = document.createElement("canvas");
-  canvas.width = video.videoWidth;
-  canvas.height = video.videoHeight;
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  ctx.drawImage(video, 0, 0);
-  track.stop();
+  try {
+    await video.play();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    ctx.drawImage(video, 0, 0);
+  } finally {
+    stream.getTracks().forEach((track) => track.stop());
+    video.srcObject = null;
+  }
 
   // Try jsQR directly on the captured frame first (faster than re-encoding to file)
+  const { default: jsQR } = await import("jsqr");
   const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  const result = tryJsQR(imageData, canvas.width, canvas.height);
+  const result = tryJsQR(jsQR, imageData, canvas.width, canvas.height);
   if (result) return result;
 
   // Fallback: encode to file and run full scanFromImage pipeline
@@ -160,13 +173,14 @@ export async function scanFromScreen() {
 }
 
 export async function generateMigrationQrDataUrls(accounts, batchSize = 5) {
+  const { default: QRCode } = await import("qrcode");
   const uris = buildGoogleMigrationUris(accounts, batchSize);
   const urls = [];
   for (const uri of uris) {
     const dataUrl = await QRCode.toDataURL(uri, {
       width: 360,
       margin: 3,
-      color: { dark: cssVar("--qr-dark") || "#e6edf3", light: cssVar("--qr-light") || "#161b22" },
+      color: { dark: cssVar("--qr-dark"), light: cssVar("--qr-light") },
       errorCorrectionLevel: "M",
     });
     urls.push(dataUrl);
@@ -175,6 +189,7 @@ export async function generateMigrationQrDataUrls(accounts, batchSize = 5) {
 }
 
 export async function generateQrDataUrl(account) {
+  const { default: QRCode } = await import("qrcode");
   const isHotp = account.account_type === "hotp";
   const type = isHotp ? "hotp" : "totp";
   const params = new URLSearchParams({
@@ -194,7 +209,7 @@ export async function generateQrDataUrl(account) {
   const uri = `otpauth://${type}/${label}?${params}`;
   return QRCode.toDataURL(uri, {
     width: 256,
-    margin: 2,
-    color: { dark: cssVar("--qr-dark") || "#e6edf3", light: cssVar("--qr-light") || "#161b22" },
+    margin: 4,
+    color: { dark: cssVar("--qr-dark"), light: cssVar("--qr-light") },
   });
 }

@@ -37,7 +37,8 @@ export async function requestPushPermission() {
  */
 export async function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) throw new Error(t("err.sw.not.supported"));
-  const reg = await navigator.serviceWorker.register("/sw.js");
+  const base = import.meta.env.BASE_URL;
+  const reg = await navigator.serviceWorker.register(`${base}sw.js`, { scope: base });
   await navigator.serviceWorker.ready;
   return reg;
 }

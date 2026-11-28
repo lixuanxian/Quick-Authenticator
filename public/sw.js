@@ -1,13 +1,13 @@
-const CACHE_VERSION = 2;
-const CACHE_NAME = `quick-auth-v${CACHE_VERSION}`;
+const BUILD_ASSETS = [];
+const BUILD_ID = 'local';
 
 // Derive base path from the SW's own location.
 // e.g. /Quick-Authenticator/sw.js → BASE = /Quick-Authenticator/
 //      /sw.js                     → BASE = /
 const BASE = new URL('./', self.location).pathname;
+const CACHE_PREFIX = `quick-auth-${encodeURIComponent(BASE)}-`;
+const CACHE_NAME = CACHE_PREFIX + BUILD_ID;
 
-// Core shell assets — precached on install.
-// Vite-hashed JS/CSS are cached dynamically on first request.
 const PRECACHE_URLS = [
   BASE,
   BASE + 'index.html',
@@ -23,7 +23,9 @@ const PRECACHE_URLS = [
   BASE + 'fonts/jetbrains-mono-400.ttf',
   BASE + 'fonts/jetbrains-mono-600.ttf',
   BASE + 'fonts/jetbrains-mono-700.ttf',
+  ...BUILD_ASSETS.map((asset) => BASE + asset),
 ];
+const STATIC_URLS = new Set(PRECACHE_URLS);
 
 // ── Lifecycle ────────────────────────────────────────────────────────────────
 
@@ -35,13 +37,12 @@ self.addEventListener('install', (e) => {
 });
 
 self.addEventListener('activate', (e) => {
-  // Delete all caches that don't match the current version
-  e.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
-  );
-  self.clients.claim();
+  e.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME)
+      .map((key) => caches.delete(key)));
+    await self.clients.claim();
+  })());
 });
 
 // App sends 'skipWaiting' when user accepts the update
@@ -51,36 +52,22 @@ self.addEventListener('message', (e) => {
   }
 });
 
-// ── Fetch: Cache-First ──────────────────────────────────────────────────────
-// Serve from cache if available; otherwise fetch from network and cache the
-// response.  Cache never expires — only a new CACHE_VERSION clears it.
-
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET') return;
 
   const url = new URL(e.request.url);
-  if (!url.protocol.startsWith('http')) return;
-
-  e.respondWith(
-    caches.match(e.request).then((cached) => {
-      if (cached) return cached;
-
-      return fetch(e.request).then((response) => {
-        // Cache successful same-origin responses
-        if (response.status === 200) {
-          const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(e.request, clone));
-        }
-        return response;
-      });
-    })
-  );
+  if (url.origin !== self.location.origin || !STATIC_URLS.has(url.pathname)) return;
+  const asset = url.pathname;
+  e.respondWith((async () => {
+    const cache = await caches.open(CACHE_NAME);
+    return await cache.match(asset) || fetch(e.request);
+  })());
 });
 
 // ── Push Notifications ──────────────────────────────────────────────────────
 
 self.addEventListener('push', (e) => {
-  let data = { title: 'Quick Authenticator', body: 'New authentication request received' };
+  let data = { title: 'Quick Auth', body: 'New authentication request received' };
   if (e.data) {
     try { data = e.data.json(); } catch { data.body = e.data.text(); }
   }
@@ -98,7 +85,7 @@ self.addEventListener('push', (e) => {
     requireInteraction: true,
   };
 
-  e.waitUntil(self.registration.showNotification(data.title || 'Quick Authenticator', options));
+  e.waitUntil(self.registration.showNotification(data.title || 'Quick Auth', options));
 });
 
 self.addEventListener('notificationclick', (e) => {

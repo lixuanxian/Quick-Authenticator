@@ -1,9 +1,10 @@
 [package]
 name = "quick-authenticator"
 version = "1.0.0"
-description = "快捷验证器 — Quick Authenticator compatible with Google Authenticator & Okta Verify"
+description = "Multi-factor authentication client with OTP codes, passkeys, and push notifications"
 authors = ["sean@kineviz.com"]
 edition = "2021"
+rust-version = "1.89"
 
 [lib]
 name = "quick_authenticator_lib"
@@ -18,7 +19,6 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
-tauri-plugin-store = "2"
 tauri-plugin-clipboard-manager = "2"
 
 [profile.release]

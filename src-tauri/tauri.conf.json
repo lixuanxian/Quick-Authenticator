@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Quick Authenticator",
+  "productName": "Quick Auth",
   "version": "1.0.2",
   "identifier": "com.quick.authenticator",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Quick Authenticator",
+        "title": "Quick Auth",
         "width": 420,
         "height": 720,
         "minWidth": 380,
@@ -37,6 +37,9 @@
       "icons/icon.ico"
     ],
     "windows": {
+      "wix": {
+        "upgradeCode": "6394c59d-2bfd-59af-b3a5-b1b1f805a941"
+      },
       "webviewInstallMode": {
         "type": "downloadBootstrapper"
       }

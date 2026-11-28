@@ -4,6 +4,7 @@ node_modules/
 # Build output
 dist/
 dist-web/
+/.local/
 src-tauri/target/
 src-tauri/gen/schemas/
 

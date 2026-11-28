@@ -1,440 +1,408 @@
+import "./styles.css";
+import "./mobile.css";
 import { platform } from "./platform.js";
 import { parseOktaVerifyUri, activateOktaVerify, isOktaVerifyUri } from "./okta-activate.js";
 import { parseGoogleMigration, isGoogleMigrationUri } from "./google-migrate.js";
 import { parseDuoUri, activateDuo, isDuoUri } from "./duo-activate.js";
 import { hasMasterPassword, setMasterPassword, verifyMasterPassword, createPasskey, signChallenge, getPasskeys, deletePasskey } from "./passkey-store.js";
 import { isPushSupported, getPushPermission, subscribePush, unsubscribePush, getCurrentSubscription, onPushAction, saveVapidKey, getPushConfig, respondToPush } from "./push-service.js";
-import { t, initLang, setLang, getLang, cssVar } from "./i18n.js";
+import { t, initLang, setLang, getLang } from "./i18n.js";
+import { AccountStoreError, VaultError } from "./account-store.js";
+import { renderBackup } from "./backup-view.js";
+import { renderHome } from "./home-view.js";
+import { esc, icon, openDialog } from "./ui.js";
+import { registerOfflineShell } from "./pwa.js";
+import { renderVaultUnlock, showVaultSettings } from "./vault-view.js";
+import { accountIdentity } from "./backup.js";
 
-// ── State ──────────────────────────────────────────────────────────────────
-let accounts = [];
-let view = "home"; // home | add | edit | passkeys | add-passkey | push-settings
-let editingId = null;
-let searchQuery = "";
-let copiedId = null;
-let tickInterval = null;
-
-// ── Theme ─────────────────────────────────────────────────────────────────
+const app = document.getElementById("app");
 const THEME_STORAGE_KEY = "totp_authenticator_theme";
-const THEME_BG = { dark: "#161b22", light: "#f6f8fa" };
+const LAYOUT_STORAGE_KEY = "quick_auth_layout";
+const THEME_BG = { dark: "#111a23", light: "#ffffff" };
+const LAYOUT_OPTIONS = [["auto", "layout"], ["desktop", "device"], ["mobile", "phone"]];
+const IDLE_TIMEOUT = 5 * 60 * 1000;
+const colorScheme = window.matchMedia("(prefers-color-scheme: light)");
+const compactViewport = window.matchMedia("(max-width: 639px)");
+const homePreferences = { query: "", favorites: false };
+let layoutPreference = "auto";
+let accounts = [];
+let accountState;
+let storageError = false;
+let vaultLocked = false;
+let view = "home";
+let editingId;
+let activePanel;
+let toastTimer;
+let lastInteraction = Date.now();
+let lockPending = false;
 
-function initTheme() {
-  const saved = localStorage.getItem(THEME_STORAGE_KEY);
-  if (saved) {
-    document.documentElement.setAttribute("data-theme", saved);
-  } else if (window.matchMedia("(prefers-color-scheme: light)").matches) {
-    document.documentElement.setAttribute("data-theme", "light");
-  }
-  // Sync Android native status bar area background with current theme
-  syncAndroidStatusBar();
+function savedTheme() {
+  try { return localStorage.getItem(THEME_STORAGE_KEY); } catch { return null; }
 }
 
-function syncAndroidStatusBar() {
-  const theme = document.documentElement.getAttribute("data-theme") || "dark";
-  const color = THEME_BG[theme];
-  if (window.AndroidBridge?.setStatusBarColor) {
-    window.AndroidBridge.setStatusBarColor(color);
-  } else if (/Android/i.test(navigator.userAgent)) {
-    // Bridge may not be attached yet, retry
-    setTimeout(() => {
-      if (window.AndroidBridge?.setStatusBarColor) {
-        window.AndroidBridge.setStatusBarColor(color);
-      }
-    }, 500);
-  }
-}
-
-function getTheme() {
-  return document.documentElement.getAttribute("data-theme") || "dark";
+function setTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  document.querySelector('meta[name="theme-color"]').content = THEME_BG[theme];
+  window.AndroidBridge?.setStatusBarColor?.(THEME_BG[theme]);
+  const control = app.querySelector("#btn-theme");
+  if (control) control.innerHTML = icon(theme === "dark" ? "sun" : "moon", 18);
 }
 
 function toggleTheme() {
-  const next = getTheme() === "light" ? "dark" : "light";
-  document.documentElement.setAttribute("data-theme", next);
-  localStorage.setItem(THEME_STORAGE_KEY, next);
-  syncAndroidStatusBar();
-  render();
+  const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+  try { localStorage.setItem(THEME_STORAGE_KEY, next); } catch {}
+  setTheme(next);
+}
+
+function applyLayout() {
+  const prefersMobile = platform.isMobile || (!platform.isDesktop && compactViewport.matches);
+  const layout = layoutPreference === "auto" ? (prefersMobile ? "mobile" : "desktop") : layoutPreference;
+  document.documentElement.dataset.layout = layout;
+  const button = app.querySelector("#btn-layout");
+  if (button) {
+    const label = t("layout.current", t(`layout.${layoutPreference}`));
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.innerHTML = icon(layout === "mobile" ? "phone" : "device", 19);
+  }
+}
+
+function showLayoutOptions() {
+  const dialog = openDialog(t("layout.title"), `<div class="layout-options">
+    ${LAYOUT_OPTIONS.map(([value, glyph]) => `
+      <button type="button" class="layout-option" data-layout-option="${value}"
+        aria-pressed="${value === layoutPreference}" ${value === layoutPreference ? "autofocus" : ""}>
+        ${icon(glyph, 19)}<span>${t(`layout.${value}`)}</span>${value === layoutPreference ? icon("check", 18) : ""}
+      </button>`).join("")}
+  </div>`);
+  dialog.querySelector(".layout-options").addEventListener("click", (event) => {
+    const option = event.target.closest("[data-layout-option]");
+    if (!option) return;
+    layoutPreference = option.dataset.layoutOption;
+    try { localStorage.setItem(LAYOUT_STORAGE_KEY, layoutPreference); } catch {}
+    applyLayout();
+    dialog.close();
+  });
 }
 
 function toggleLang() {
+  const fields = [...app.querySelectorAll("main input[id], main textarea[id], main select[id]")]
+    .filter((field) => field.type !== "file" && (field.type !== "password" || field.id === "f-secret") && field.id !== "search");
+  const draft = fields.map((field) => [field.id, field.value]);
+  const selectedTab = app.querySelector(".tab-btn.active")?.dataset.tab;
+  const selectedType = app.querySelector(".type-btn.active")?.dataset.type;
+  const advancedOpen = app.querySelector(".advanced-otp")?.open;
+  const restoreMode = app.querySelector('[data-file-mode][aria-pressed="true"]')?.dataset.fileMode;
+  const backupPanel = app.querySelector('[data-backup-panel][aria-pressed="true"]')?.dataset.backupPanel;
   setLang(getLang() === "zh" ? "en" : "zh");
-  document.title = t("app.name");
+  render();
+  if (selectedTab) app.querySelector(`[data-tab="${selectedTab}"]`)?.click();
+  if (selectedType) app.querySelector(`[data-type="${selectedType}"]`)?.click();
+  if (advancedOpen !== undefined) app.querySelector(".advanced-otp").open = advancedOpen;
+  if (backupPanel) app.querySelector(`[data-backup-panel="${backupPanel}"]`)?.click();
+  if (restoreMode) app.querySelector(`[data-file-mode="${restoreMode}"]`)?.click();
+  for (const [id, value] of draft) {
+    const field = document.getElementById(id);
+    if (!field) continue;
+    field.value = value;
+    field.dispatchEvent(new Event("input"));
+  }
+  app.querySelector("#btn-lang")?.focus();
+}
+
+function applyAccountState(state) {
+  vaultLocked = false;
+  accountState = state;
+  accounts = state.accounts;
+  activePanel?.update?.();
+}
+
+async function updateAccountState(change) {
+  const state = await platform.accountStore.update(async (current) => {
+    const next = await change(current);
+    if (next.accounts !== current.accounts && next.sync && next.sync === current.sync) {
+      return { ...next, sync: { ...next.sync, pending: true } };
+    }
+    return next;
+  });
+  applyAccountState(state);
+  return state;
+}
+
+async function loadAccounts() {
+  storageError = false;
+  render();
+  try {
+    const previous = accountState;
+    const state = await platform.accountStore.load();
+    if (accountState === previous) applyAccountState(state);
+  } catch (error) {
+    if (error instanceof VaultError && error.reason === "locked") enterVaultLock();
+    else storageError = true;
+  }
   render();
 }
 
-window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", (e) => {
-  if (!localStorage.getItem(THEME_STORAGE_KEY)) {
-    document.documentElement.setAttribute("data-theme", e.matches ? "light" : "dark");
-  }
-});
-
-// ── Store ──────────────────────────────────────────────────────────────────
-async function initStore() {
-  await platform.initStore();
-  accounts = await platform.getAccounts();
+function enterVaultLock() {
+  vaultLocked = true;
+  accountState = undefined;
+  accounts = [];
+  homePreferences.query = "";
+  homePreferences.favorites = false;
+  editingId = undefined;
+  view = "home";
+  platform.stopScanner();
+  document.querySelectorAll(".modal-overlay").forEach((overlay) => overlay.remove());
+  document.querySelectorAll("dialog[open]").forEach((dialog) => dialog.close());
 }
 
-async function saveAccounts() {
-  await platform.saveAccounts(accounts);
-}
-
-// ── OTP Code Refresh ────────────────────────────────────────────────────────
-async function refreshCodes() {
-  if (!accounts.length) return;
-
-  // Refresh HOTP codes (generate current code without incrementing)
-  for (const acc of accounts) {
-    if (acc.account_type !== "hotp") continue;
-    try {
-      const result = await platform.generateHotp(acc);
-      const el = document.querySelector(`[data-id="${acc.id}"]`);
-      if (!el) continue;
-      const codeEl = el.querySelector(".code");
-      if (codeEl && codeEl.textContent === "······") {
-        const formatted = result.code.length === 6
-          ? result.code.slice(0, 3) + " " + result.code.slice(3)
-          : result.code;
-        codeEl.textContent = formatted;
-      }
-    } catch (e) { /* skip */ }
-  }
-
-  // Refresh TOTP codes
+async function lockVault() {
+  if (lockPending || !platform.accountStore.isProtected()) return;
+  lockPending = true;
+  const button = app.querySelector("#btn-lock-vault");
+  if (button) button.disabled = true;
   try {
-    const results = await platform.generateAllTotp(accounts);
-    results.forEach((data) => {
-      if (data.error) {
-        console.warn("TOTP error for", data.id, data.error);
-        return;
-      }
-      const el = document.querySelector(`[data-id="${data.id}"]`);
-      if (!el) return;
-      const codeEl = el.querySelector(".code");
-      const timerEl = el.querySelector(".timer-ring-progress");
-      const secsEl = el.querySelector(".secs");
-      if (codeEl) {
-        const formatted = data.code.length === 6
-          ? data.code.slice(0, 3) + " " + data.code.slice(3)
-          : data.code;
-        codeEl.textContent = formatted;
-        codeEl.classList.toggle("urgent", data.remaining <= 5);
-      }
-      if (timerEl) {
-        const circumference = 2 * Math.PI * 16;
-        timerEl.style.strokeDashoffset = circumference * (1 - data.progress);
-        timerEl.style.stroke = data.remaining <= 5 ? cssVar("--timer-danger") : data.remaining <= 10 ? cssVar("--timer-warn") : cssVar("--timer-ok");
-      }
-      if (secsEl) secsEl.textContent = data.remaining + "s";
-    });
-  } catch (e) {
-    console.error("refresh error", e);
+    await platform.accountStore.lock();
+    enterVaultLock();
+    render();
+  } finally {
+    lockPending = false;
   }
 }
 
-// ── Render ─────────────────────────────────────────────────────────────────
-function render() {
-  const app = document.getElementById("app");
-  app.innerHTML = "";
+async function unlockVault(password) {
+  applyAccountState(await platform.accountStore.unlock(password));
+  lastInteraction = Date.now();
+  render();
+}
 
-  const shell = document.createElement("div");
-  shell.className = "shell";
-  shell.innerHTML = renderShell();
-  app.appendChild(shell);
-
-  // titlebar drag (desktop only)
-  if (platform.isDesktop) {
-    const titlebar = shell.querySelector(".titlebar");
-    if (titlebar) {
-      titlebar.addEventListener("mousedown", (e) => {
-        if (!e.target.closest("button")) platform.startDragging();
-      });
-    }
-    shell.querySelector("#btn-close")?.addEventListener("click", () => platform.closeWindow());
-    shell.querySelector("#btn-minimize")?.addEventListener("click", () => platform.minimizeWindow());
-    shell.querySelector("#btn-maximize")?.addEventListener("click", () => platform.toggleMaximize());
-  }
-  shell.querySelector("#btn-theme")?.addEventListener("click", toggleTheme);
-  shell.querySelector("#btn-lang")?.addEventListener("click", toggleLang);
-
-  if (view === "home") renderHome(shell);
-  else if (view === "add") renderForm(shell, false);
-  else if (view === "edit") renderForm(shell, true);
-  else if (view === "passkeys") renderPasskeys(shell);
-  else if (view === "add-passkey") renderAddPasskey(shell);
-  else if (view === "push-settings") renderPushSettings(shell);
-
-  // Start ticking
-  clearInterval(tickInterval);
-  tickInterval = setInterval(refreshCodes, 1000);
-  refreshCodes();
+function configureVault() {
+  const store = platform.accountStore;
+  const protectedOnDisk = store.isProtected();
+  showVaultSettings(protectedOnDisk, async (password) => {
+    const state = protectedOnDisk ? await store.disableProtection(password) : await store.enableProtection(password);
+    applyAccountState(state);
+    lastInteraction = Date.now();
+    render();
+    notify(t(protectedOnDisk ? "vault.disabled" : "vault.enabled"));
+  });
 }
 
 function renderShell() {
-  const titleIcon = `<svg width="18" height="18" viewBox="0 0 512 512"><defs><linearGradient id="ti" x1=".5" y1="0" x2=".5" y2="1"><stop offset="0%" stop-color="#34d399"/><stop offset="100%" stop-color="#059669"/></linearGradient></defs><path d="M256 80 L110 148 V280 C110 378 256 452 256 452 S402 378 402 280 V148 Z" fill="#10b981" fill-opacity=".10"/><path d="M256 80 L110 148 V280 C110 378 256 452 256 452 S402 378 402 280 V148 Z" fill="none" stroke="url(#ti)" stroke-width="12" stroke-linejoin="round"/><path d="M224 253 V230 A32 32 0 0 1 288 230 V253" fill="none" stroke="url(#ti)" stroke-width="14" stroke-linecap="round"/><rect x="202" y="253" width="108" height="82" rx="12" fill="url(#ti)"/><circle cx="256" cy="284" r="14" fill="var(--bg2)"/><path d="M248 292 L256 323 L264 292 Z" fill="var(--bg2)"/></svg>`;
-  const sunIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>`;
-  const moonIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
-  const themeIcon = getTheme() === "dark" ? sunIcon : moonIcon;
-  const langLabel = getLang() === "zh" ? "EN" : "中";
+  const current = view === "backup" ? "backup" : ["passkeys", "add-passkey", "push-settings"].includes(view) ? "passkeys" : "home";
+  const destinations = [
+    ["home", "shield", "ui.codes"],
+    ["passkeys", "key", "ui.passkeys"],
+    ["backup", "backup", "ui.backup"],
+  ];
+  const native = platform.isDesktop;
+  const languageCode = getLang() === "zh" ? "EN" : "中";
+  return `
+    <header class="app-chrome ${native ? "native-chrome" : ""}">
+      <div class="chrome-inner">
+        <button class="brand-button" type="button" data-go="home" aria-label="${t("app.name")}">
+          <span class="brand-mark">${icon("shield", 21)}</span>
+          <span class="brand-name">${t("app.name")}</span>
+        </button>
+        <div class="chrome-actions">
+          ${accountState && platform.accountStore.isProtected() ? `
+            <button type="button" class="icon-button" id="btn-lock-vault" title="${t("vault.lock")}" aria-label="${t("vault.lock")}">${icon("lock", 18)}</button>` : ""}
+          <button type="button" class="icon-button" id="btn-layout" aria-haspopup="dialog"></button>
+          <button type="button" class="icon-button" id="btn-theme" title="${t("settings.theme")}" aria-label="${t("settings.theme")}">
+            ${icon(document.documentElement.dataset.theme === "light" ? "moon" : "sun", 18)}
+          </button>
+          <button type="button" class="icon-button language-button" id="btn-lang" title="${t("settings.language")}" aria-label="${languageCode} · ${t("settings.language")}">${languageCode}</button>
+        </div>
+      </div>
+      ${native ? `<div class="window-controls">
+        <button type="button" class="icon-button" id="btn-minimize" title="${t("ui.minimize")}" aria-label="${t("ui.minimize")}">−</button>
+        <button type="button" class="icon-button" id="btn-maximize" title="${t("ui.maximize")}" aria-label="${t("ui.maximize")}">□</button>
+        <button type="button" class="icon-button window-close" id="btn-close" title="${t("ui.close")}" aria-label="${t("ui.close")}">${icon("close", 16)}</button>
+      </div>` : ""}
+    </header>
+    <div class="workspace">
+      <aside class="side-panel">
+        <nav aria-label="${t("ui.navigation")}" class="main-nav">
+          ${destinations.map(([target, glyph, label]) => `
+            <button type="button" class="nav-link" data-go="${target}" ${target === current ? 'aria-current="page"' : ""}>
+              ${icon(glyph, 19)} <span>${t(label)}</span>
+            </button>`).join("")}
+        </nav>
+        ${view === "home" && accountState ? `
+          <button type="button" class="mobile-add button-primary" data-go="add" title="${t("add.account")}" aria-label="${t("add.account")}">${icon("plus", 25)}</button>` : ""}
+        ${accountState ? `<div class="local-status"><span></span>${t("ui.status.local")}</div>` : ""}
+      </aside>
+      <main class="content" id="main-content"></main>
+    </div>
+    <div class="app-toast" role="status" id="app-toast"></div>`;
+}
+
+function goTo(destination) {
+  if (view === destination) return;
+  view = destination;
+  render();
+  const heading = app.querySelector("main h1, main h2");
+  if (heading) {
+    heading.setAttribute("tabindex", "-1");
+    heading.focus({ preventScroll: true });
+  }
+}
+
+function render() {
+  activePanel?.dispose?.();
+  activePanel = undefined;
+  const shell = document.createElement("div");
+  shell.className = `shell${platform.isDesktop ? " native-shell" : ""}`;
+  shell.toggleAttribute("data-tab-bar", Boolean(accountState) && ["home", "passkeys", "backup"].includes(view));
+  shell.innerHTML = renderShell();
+  app.replaceChildren(shell);
+  applyLayout();
 
   if (platform.isDesktop) {
-    return `
-<div class="titlebar" data-tauri-drag-region>
-  <div class="titlebar-title" data-tauri-drag-region>${titleIcon} ${t("app.name")}</div>
-  <div class="titlebar-actions" data-tauri-drag-region>
-    <button id="btn-theme" class="tb-btn" title="${t("settings.theme")}">${themeIcon}</button>
-    <button id="btn-lang" class="tb-btn" title="${t("settings.language")}">${langLabel}</button>
-  </div>
-  <div class="titlebar-controls" data-tauri-drag-region>
-    <button id="btn-minimize" class="tb-btn">─</button>
-    <button id="btn-maximize" class="tb-btn">□</button>
-    <button id="btn-close" class="tb-btn close">✕</button>
-  </div>
-</div>
-<div class="content" id="main-content"></div>`;
+    shell.querySelector(".app-chrome").addEventListener("mousedown", (event) => {
+      if (event.button === 0 && !event.target.closest("button")) platform.startDragging();
+    });
+    shell.querySelector("#btn-close").addEventListener("click", () => platform.closeWindow());
+    shell.querySelector("#btn-minimize").addEventListener("click", () => platform.minimizeWindow());
+    shell.querySelector("#btn-maximize").addEventListener("click", () => platform.toggleMaximize());
+  }
+  shell.querySelector("#btn-layout").addEventListener("click", showLayoutOptions);
+  shell.querySelector("#btn-theme").addEventListener("click", toggleTheme);
+  shell.querySelector("#btn-lang").addEventListener("click", toggleLang);
+  shell.querySelector("#btn-lock-vault")?.addEventListener("click", lockVault);
+  shell.querySelectorAll("[data-go]").forEach((button) => {
+    button.disabled = !accountState;
+    button.addEventListener("click", () => goTo(button.dataset.go));
+  });
+
+  const content = shell.querySelector("#main-content");
+  if (!accountState) {
+    if (vaultLocked) {
+      renderVaultUnlock(content, unlockVault);
+      return;
+    }
+    content.innerHTML = `<div class="empty account-empty" role="${storageError ? "alert" : "status"}">
+      ${storageError ? `<p>${t("ui.storage.error")}</p><button class="button-secondary" type="button">${t("ui.retry")}</button>`
+        : `<div class="spinner"></div><p>${t("ui.loading")}</p>`}
+    </div>`;
+    content.querySelector("button")?.addEventListener("click", loadAccounts);
+    return;
   }
 
-  return `
-<div class="app-header">
-  <div class="titlebar-title">${titleIcon} ${t("app.name")}</div>
-  <div class="titlebar-actions">
-    <button id="btn-theme" class="tb-btn" title="${t("settings.theme")}">${themeIcon}</button>
-    <button id="btn-lang" class="tb-btn" title="${t("settings.language")}">${langLabel}
-  </div>
-</div>
-<div class="content" id="main-content"></div>`;
+  if (view === "home") {
+    activePanel = renderHome(content, {
+      platform,
+      getAccounts: () => accounts,
+      preferences: homePreferences,
+      mobileAdd: shell.querySelector(".mobile-add"),
+      providerIcon: getProviderIcon,
+      actions: {
+        add: () => goTo("add"),
+        copy: copyCode,
+        delete: deleteAccount,
+        edit: (account) => { editingId = account.id; goTo("edit"); },
+        favorite: toggleFavorite,
+        next: refreshHotpCode,
+        qr: showQrModal,
+      },
+    });
+  } else if (view === "backup") {
+    activePanel = renderBackup(content, {
+      platform,
+      getState: () => accountState,
+      updateState: updateAccountState,
+      confirm: showConfirm,
+      configureVault,
+      exportMigration: showMigrationExportModal,
+    });
+  } else if (view === "add" || view === "edit") renderForm(shell, view === "edit");
+  else if (view === "passkeys") renderPasskeys(shell);
+  else if (view === "add-passkey") renderAddPasskey(shell);
+  else if (view === "push-settings") renderPushSettings(shell);
+  const back = content.querySelector("#btn-back");
+  back?.setAttribute("aria-label", t("ui.back"));
 }
 
-function renderHome(shell) {
-  const content = shell.querySelector("#main-content");
-  const filtered = accounts.filter(a =>
-    !searchQuery ||
-    a.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-    a.issuer.toLowerCase().includes(searchQuery.toLowerCase())
-  );
-
-  content.innerHTML = `
-<div class="nav-tabs">
-  <button class="nav-btn active" data-nav="otp">
-    <svg width="14" height="14" viewBox="0 0 512 512"><defs><linearGradient id="oti" x1=".5" y1="0" x2=".5" y2="1"><stop offset="0%" stop-color="#34d399"/><stop offset="100%" stop-color="#059669"/></linearGradient></defs><path d="M256 80 L110 148 V280 C110 378 256 452 256 452 S402 378 402 280 V148 Z" fill="#10b981" fill-opacity=".10"/><path d="M256 80 L110 148 V280 C110 378 256 452 256 452 S402 378 402 280 V148 Z" fill="none" stroke="url(#oti)" stroke-width="12" stroke-linejoin="round"/><path d="M224 253 V230 A32 32 0 0 1 288 230 V253" fill="none" stroke="url(#oti)" stroke-width="14" stroke-linecap="round"/><rect x="202" y="253" width="108" height="82" rx="12" fill="url(#oti)"/><circle cx="256" cy="284" r="14" fill="var(--bg2)"/><path d="M248 292 L256 323 L264 292 Z" fill="var(--bg2)"/></svg>
-    ${t("nav.otp")}
-  </button>
-  <button class="nav-btn" data-nav="passkeys">
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
-    ${t("nav.passkey")}
-  </button>
-</div>
-<div class="toolbar">
-  <div class="search-wrap">
-    <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-      <circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/>
-    </svg>
-    <input id="search" class="search" placeholder="${t("search.placeholder")}" value="${searchQuery}" />
-  </div>
-  <button class="btn-export" id="btn-export" title="${t("export.title")}">
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
-    </svg>
-  </button>
-  <button class="btn-add" id="btn-add-account" title="${t("add.account")}">
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-      <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
-    </svg>
-  </button>
-</div>
-
-<div class="accounts-list" id="accounts-list">
-  ${filtered.length === 0 ? renderEmpty() : filtered.map(renderAccountCard).join("")}
-</div>
-`;
-
-  content.querySelector("#search")?.addEventListener("input", e => {
-    searchQuery = e.target.value;
-    render();
-  });
-
-  content.querySelectorAll(".nav-btn").forEach(btn => {
-    btn.addEventListener("click", () => {
-      if (btn.dataset.nav === "passkeys") { view = "passkeys"; render(); }
-    });
-  });
-
-  content.querySelector("#btn-add-account")?.addEventListener("click", () => {
-    view = "add";
-    render();
-  });
-
-  content.querySelector("#btn-export")?.addEventListener("click", () => {
-    if (accounts.length === 0) { showAlert(t("no.accounts")); return; }
-    showMigrationExportModal();
-  });
-
-  filtered.forEach(acc => {
-    const card = content.querySelector(`[data-id="${acc.id}"]`);
-    if (!card) return;
-    card.querySelector(".btn-copy")?.addEventListener("click", () => copyCode(acc));
-    card.querySelector(".btn-qr")?.addEventListener("click", (e) => {
-      e.stopPropagation();
-      showQrModal(acc);
-    });
-    card.querySelector(".btn-edit")?.addEventListener("click", (e) => {
-      e.stopPropagation();
-      editingId = acc.id;
-      view = "edit";
-      render();
-    });
-    card.querySelector(".btn-delete")?.addEventListener("click", (e) => {
-      e.stopPropagation();
-      deleteAccount(acc.id);
-    });
-    card.querySelector(".btn-hotp-refresh")?.addEventListener("click", (e) => {
-      e.stopPropagation();
-      refreshHotpCode(acc.id);
-    });
-  });
+function notify(message, tone = "") {
+  const toast = app.querySelector("#app-toast");
+  toast.dataset.tone = tone;
+  toast.textContent = message;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.textContent = ""; }, 2600);
 }
 
-function renderEmpty() {
-  return `
-<div class="empty">
-  <div class="empty-icon">
-    <img src="${import.meta.env.BASE_URL}icons/icon.svg" width="56" height="56" alt="" style="opacity:0.9" />
-  </div>
-  <p class="empty-title">${t("empty.title")}</p>
-  <p class="empty-sub">${t("empty.sub")}</p>
-</div>`;
+async function appendAccounts(incoming) {
+  let added = 0;
+  await updateAccountState((state) => {
+    const existing = new Set(state.accounts.map(accountIdentity));
+    const unique = incoming.filter((account) => {
+      const key = accountIdentity(account);
+      if (existing.has(key)) return false;
+      existing.add(key);
+      return true;
+    });
+    added = unique.length;
+    return added ? { ...state, accounts: [...state.accounts, ...unique] } : state;
+  });
+  return added;
 }
 
-function renderAccountCard(acc) {
-  const circumference = 2 * Math.PI * 16;
-  const initials = (acc.issuer || acc.name || "?").slice(0, 2).toUpperCase();
-  const color = stringToColor(acc.issuer + acc.name);
-  const isHotp = acc.account_type === "hotp";
-
-  const timerOrRefresh = isHotp
-    ? `<button class="btn-hotp-refresh" data-id="${acc.id}" title="${t("hotp.refresh")}">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-          <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
-        </svg>
-      </button>`
-    : `<div class="timer-ring">
-        <svg width="40" height="40" viewBox="0 0 40 40">
-          <circle cx="20" cy="20" r="16" fill="none" stroke="var(--ring-bg)" stroke-width="2.5"/>
-          <circle class="timer-ring-progress" cx="20" cy="20" r="16" fill="none"
-            stroke="var(--timer-ok)" stroke-width="2.5"
-            stroke-dasharray="${circumference}"
-            stroke-dashoffset="${circumference * 0.5}"
-            stroke-linecap="round"
-            transform="rotate(-90 20 20)"
-            style="transition: stroke-dashoffset 0.8s linear, stroke 0.3s"/>
-          <text class="secs" x="20" y="24" text-anchor="middle" font-size="9" fill="var(--ring-text)" font-family="JetBrains Mono">--s</text>
-        </svg>
-      </div>`;
-
-  const typeBadge = isHotp ? `<span class="type-badge hotp">HOTP</span>` : "";
-
-  return `
-<div class="account-card${isHotp ? " hotp-card" : ""}" data-id="${acc.id}">
-  <div class="card-left">
-    <div class="avatar" style="background:${color}">
-      ${getProviderIcon(acc.issuer) || initials}
-    </div>
-    <div class="card-info">
-      <span class="card-issuer">${esc(acc.issuer || t("unknown.service"))}${typeBadge}</span>
-      <span class="card-name">${esc(acc.name)}</span>
-    </div>
-  </div>
-  <div class="card-right">
-    ${timerOrRefresh}
-    <button class="btn-copy code" data-id="${acc.id}">······</button>
-    <div class="card-actions">
-      <button class="btn-icon btn-qr" title="${t("show.qr")}">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <rect x="2" y="2" width="8" height="8" rx="1"/><rect x="14" y="2" width="8" height="8" rx="1"/>
-          <rect x="2" y="14" width="8" height="8" rx="1"/><rect x="14" y="14" width="4" height="4"/>
-          <line x1="22" y1="14" x2="22" y2="22"/><line x1="14" y1="22" x2="22" y2="22"/>
-        </svg>
-      </button>
-      <button class="btn-icon btn-edit" title="${t("edit")}">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
-          <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
-        </svg>
-      </button>
-      <button class="btn-icon btn-delete" title="${t("delete")}">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
-          <path d="M10 11v6"/><path d="M14 11v6"/>
-        </svg>
-      </button>
-    </div>
-  </div>
-</div>`;
+function reportStorageError(error, fallback) {
+  if (error instanceof AccountStoreError) showAlert(t("ui.storage.save.error"));
+  else showAlert(fallback);
 }
 
+let importing = false;
 async function handleScannedText(text) {
-  if (text.startsWith("otpauth://") && !isOktaVerifyUri(text)) {
-    try {
-      const account = await platform.parseOtpauthUri(text);
-      accounts.push(account);
-      await saveAccounts();
-      view = "home";
-      render();
-    } catch (e) {
-      showAlert(t("alert.parse.failed") + e);
+  if (importing) return;
+  importing = true;
+  let service;
+  let failure = "alert.parse.failed";
+  try {
+    let incoming;
+    const migration = isGoogleMigrationUri(text);
+    if (isOktaVerifyUri(text)) {
+      service = "Okta Verify";
+      failure = "alert.okta.failed";
+      showActivatingModal(service);
+      incoming = [await activateOktaVerify(parseOktaVerifyUri(text))];
+    } else if (isDuoUri(text)) {
+      service = "Duo Mobile";
+      failure = "alert.duo.failed";
+      showActivatingModal(service);
+      incoming = [await activateDuo(parseDuoUri(text))];
+    } else if (migration) {
+      failure = "alert.import.failed";
+      incoming = parseGoogleMigration(text);
+    } else if (text.startsWith("otpauth://")) {
+      incoming = [await platform.parseOtpauthUri(text)];
+    } else {
+      showAlert(t("alert.unsupported.qr"));
+      return;
     }
-  } else if (isOktaVerifyUri(text)) {
-    showActivatingModal("Okta Verify");
-    try {
-      const params = parseOktaVerifyUri(text);
-      const account = await activateOktaVerify(params);
-      accounts.push(account);
-      await saveAccounts();
-      closeActivatingModal();
-      view = "home";
-      render();
-    } catch (e) {
-      closeActivatingModal();
-      showAlert(t("alert.okta.failed") + e.message);
+
+    const added = await appendAccounts(incoming);
+    if (!added) {
+      showAlert(migration ? t("alert.import.all.exist", incoming.length) : t("ui.duplicate"));
+      return;
     }
-  } else if (isDuoUri(text)) {
-    showActivatingModal("Duo Mobile");
-    try {
-      const params = parseDuoUri(text);
-      const account = await activateDuo(params);
-      accounts.push(account);
-      await saveAccounts();
-      closeActivatingModal();
-      view = "home";
-      render();
-    } catch (e) {
-      closeActivatingModal();
-      showAlert(t("alert.duo.failed") + e.message);
-    }
-  } else if (isGoogleMigrationUri(text)) {
-    try {
-      const imported = parseGoogleMigration(text);
-      const existing = new Set(accounts.map(a => `${a.issuer}|${a.name}|${a.secret}`));
-      const newAccounts = imported.filter(a => !existing.has(`${a.issuer}|${a.name}|${a.secret}`));
-      if (newAccounts.length === 0) {
-        showAlert(t("alert.import.all.exist", imported.length));
-        return;
-      }
-      accounts.push(...newAccounts);
-      await saveAccounts();
-      view = "home";
-      render();
-      showAlert(t("alert.import.success", newAccounts.length, imported.length - newAccounts.length));
-    } catch (e) {
-      showAlert(t("alert.import.failed") + e.message);
-    }
-  } else {
-    showAlert(t("alert.unsupported.qr"));
+    goTo("home");
+    if (migration) notify(t("alert.import.success", added, incoming.length - added));
+  } catch (error) {
+    reportStorageError(error, t(failure).trim().replace(/[:：]$/, ""));
+  } finally {
+    if (service) closeActivatingModal();
+    importing = false;
   }
 }
 
 function renderForm(shell, isEdit) {
   const acc = isEdit ? accounts.find(a => a.id === editingId) : null;
   const content = shell.querySelector("#main-content");
+  const hasCamera = Boolean(navigator.mediaDevices?.getUserMedia);
+  const hasScreenCapture = Boolean(navigator.mediaDevices?.getDisplayMedia);
+  const customOtp = acc && (acc.account_type === "hotp" || acc.algorithm !== "SHA1" || acc.digits !== 6 || acc.period !== 30);
+  content.classList.add("editor-page");
 
   content.innerHTML = `
 <div class="form-header">
@@ -446,126 +414,110 @@ function renderForm(shell, isEdit) {
   <h2 class="form-title">${isEdit ? t("form.title.edit") : t("form.title.add")}</h2>
 </div>
 
-${!isEdit ? `<div class="form-tabs">
-  <button class="tab-btn active" data-tab="scan">${t("tab.scan")}</button>
-  <button class="tab-btn" data-tab="manual">${t("tab.manual")}</button>
-  <button class="tab-btn" data-tab="url">${t("tab.url")}</button>
+${!isEdit ? `<div class="form-tabs" role="group" aria-label="${t("ui.setup.method")}">
+  <button type="button" class="tab-btn active" data-tab="scan" aria-pressed="true" aria-controls="tab-scan">${t("ui.setup.qr")}</button>
+  <button type="button" class="tab-btn" data-tab="manual" aria-pressed="false" aria-controls="tab-manual">${t("tab.manual")}</button>
+  <button type="button" class="tab-btn" data-tab="url" aria-pressed="false" aria-controls="tab-url">${t("tab.url")}</button>
 </div>` : ""}
 
-<div id="tab-scan" class="tab-content${isEdit ? " hidden" : ""}">
-  <button class="btn-scan" id="btn-scan-qr">
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-      <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
-      <circle cx="12" cy="13" r="4"/>
-    </svg>
-    ${t("btn.scan")}
-  </button>
-  <button class="btn-scan" id="btn-upload-image">
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-      <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
-      <circle cx="8.5" cy="8.5" r="1.5"/>
-      <polyline points="21 15 16 10 5 21"/>
-    </svg>
-    ${t("btn.upload.image")}
-  </button>
-  <input type="file" id="qr-file-input" accept="image/*" style="display:none" />
-  ${platform.isMobile ? "" : `<button class="btn-scan" id="btn-scan-screen">
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-      <rect x="2" y="3" width="20" height="14" rx="2" ry="2"/>
-      <line x1="8" y1="21" x2="16" y2="21"/>
-      <line x1="12" y1="17" x2="12" y2="21"/>
-    </svg>
-    ${t("btn.scan.screen")}
-  </button>`}
-  <p class="field-hint">${platform.isMobile ? t("scan.hint.mobile") : t("scan.hint")}</p>
+<div id="tab-scan" class="tab-content qr-setup${isEdit ? " hidden" : ""}">
+  <div class="qr-setup-intro">
+    <span class="empty-symbol">${icon("qr", 29)}</span>
+    <p>${t("ui.setup.qr.detail")}</p>
+  </div>
+  ${hasCamera ? `<button type="button" class="button-primary" id="btn-scan-qr">${icon("camera", 20)} ${t("btn.scan")}</button>` : ""}
+  <button type="button" class="${hasCamera ? "button-secondary" : "button-primary"}" id="btn-upload-image">${icon("image", 20)} ${t("btn.upload.image")}</button>
+  <input type="file" id="qr-file-input" accept="image/*" hidden />
+  ${hasScreenCapture ? `<button type="button" class="button-secondary" id="btn-scan-screen">${icon("device", 20)} ${t("btn.scan.screen")}</button>` : ""}
 </div>
 
-<div id="tab-manual" class="tab-content${isEdit ? "" : " hidden"}">
+<form id="tab-manual" class="tab-content${isEdit ? "" : " hidden"}" novalidate autocomplete="off">
   <div class="form-group">
-    <label>${t("label.type")}</label>
-    <div class="type-toggle">
-      <button class="type-btn${(acc?.account_type || "totp") === "totp" ? " active" : ""}" data-type="totp">${t("type.totp")}</button>
-      <button class="type-btn${acc?.account_type === "hotp" ? " active" : ""}" data-type="hotp">${t("type.hotp")}</button>
-    </div>
-  </div>
-  <div class="form-group">
-    <label>${t("label.name")}</label>
+    <label for="f-name">${t("label.name")}</label>
     <input type="text" id="f-name" placeholder="user@example.com" value="${esc(acc?.name || "")}" />
   </div>
   <div class="form-group">
-    <label>${t("label.issuer")}</label>
+    <label for="f-issuer">${t("label.issuer")}</label>
     <div class="issuer-combo">
+      <input type="text" id="f-issuer" placeholder="${t("issuer.placeholder")}" value="${esc(acc?.issuer || "")}" />
       <div class="issuer-chips" id="issuer-chips">
         ${["Google","Okta","GitHub","Microsoft","Amazon","Apple","Facebook","Dropbox"].map(name =>
-          `<button class="issuer-chip${(acc?.issuer||"")=== name ? " active":""}" data-issuer="${name}">${name}</button>`
+          `<button type="button" class="issuer-chip${(acc?.issuer||"")=== name ? " active":""}" data-issuer="${name}">${name}</button>`
         ).join("")}
       </div>
-      <input type="text" id="f-issuer" placeholder="${t("issuer.placeholder")}" value="${esc(acc?.issuer || "")}" />
     </div>
   </div>
   <div class="form-group">
-    <label>${t("label.secret")}</label>
+    <label for="f-secret">${t("label.secret")}</label>
     <div class="secret-wrap">
-      <input type="text" id="f-secret" placeholder="JBSWY3DPEHPK3PXP" value="${esc(acc?.secret || "")}" class="mono" autocomplete="off" />
-      ${!isEdit ? `<button class="btn-gen" id="btn-gen-secret" title="${t("gen.secret")}">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
-        </svg>
-      </button>` : ""}
+      <input type="password" id="f-secret" placeholder="JBSWY3DPEHPK3PXP" value="${esc(acc?.secret || "")}"
+        class="mono" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-describedby="secret-hint" />
+      <button type="button" class="btn-gen" id="btn-show-secret" title="${t("ui.secret.show")}" aria-label="${t("ui.secret.show")}" aria-pressed="false">${icon("lock", 16)}</button>
     </div>
-    <span class="field-hint" id="secret-hint"></span>
+    <span class="field-hint" id="secret-hint" aria-live="polite"></span>
   </div>
-  <div class="form-row">
-    <div class="form-group">
-      <label>${t("label.algo")}</label>
-      <select id="f-algo">
-        <option value="SHA1" ${(acc?.algorithm || "SHA1") === "SHA1" ? "selected" : ""}>${t("algo.default")}</option>
-        <option value="SHA256" ${acc?.algorithm === "SHA256" ? "selected" : ""}>SHA256</option>
-        <option value="SHA512" ${acc?.algorithm === "SHA512" ? "selected" : ""}>SHA512</option>
-      </select>
+  <details class="advanced-otp" ${customOtp ? "open" : ""}>
+    <summary>${t("ui.setup.advanced")} ${icon("chevron", 17)}</summary>
+    <div class="advanced-otp-fields">
+      <div class="type-toggle" role="group" aria-label="${t("label.type")}">
+        <button type="button" class="type-btn${(acc?.account_type || "totp") === "totp" ? " active" : ""}" data-type="totp">${t("type.totp")}</button>
+        <button type="button" class="type-btn${acc?.account_type === "hotp" ? " active" : ""}" data-type="hotp">${t("type.hotp")}</button>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label for="f-algo">${t("label.algo")}</label>
+          <select id="f-algo">
+            <option value="SHA1" ${(acc?.algorithm || "SHA1") === "SHA1" ? "selected" : ""}>${t("algo.default")}</option>
+            <option value="SHA256" ${acc?.algorithm === "SHA256" ? "selected" : ""}>SHA256</option>
+            <option value="SHA512" ${acc?.algorithm === "SHA512" ? "selected" : ""}>SHA512</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="f-digits">${t("label.digits")}</label>
+          <select id="f-digits">
+            <option value="6" ${(acc?.digits || 6) === 6 ? "selected" : ""}>${t("digits.6")}</option>
+            <option value="8" ${acc?.digits === 8 ? "selected" : ""}>${t("digits.8")}</option>
+            ${Number.isInteger(acc?.digits) && ![6, 8].includes(acc.digits) ? `<option value="${acc.digits}" selected>${acc.digits}</option>` : ""}
+          </select>
+        </div>
+        <div class="form-group totp-field">
+          <label for="f-period">${t("label.period")}</label>
+          <select id="f-period">
+            <option value="30" ${(acc?.period || 30) === 30 ? "selected" : ""}>30s</option>
+            <option value="60" ${acc?.period === 60 ? "selected" : ""}>60s</option>
+            ${Number.isSafeInteger(acc?.period) && ![30, 60].includes(acc.period) ? `<option value="${acc.period}" selected>${acc.period}s</option>` : ""}
+          </select>
+        </div>
+        <div class="form-group hotp-field" style="display:none">
+          <label for="f-counter">${t("label.counter")}</label>
+          <input type="number" id="f-counter" value="${acc?.counter || 0}" min="0" />
+        </div>
+      </div>
+      ${!isEdit ? `<button type="button" class="button-secondary" id="btn-gen-secret">${icon("next", 16)} ${t("gen.secret")}</button>` : ""}
     </div>
-    <div class="form-group">
-      <label>${t("label.digits")}</label>
-      <select id="f-digits">
-        <option value="6" ${(acc?.digits || 6) === 6 ? "selected" : ""}>${t("digits.6")}</option>
-        <option value="8" ${acc?.digits === 8 ? "selected" : ""}>${t("digits.8")}</option>
-      </select>
-    </div>
-    <div class="form-group totp-field">
-      <label>${t("label.period")}</label>
-      <select id="f-period">
-        <option value="30" ${(acc?.period || 30) === 30 ? "selected" : ""}>30s</option>
-        <option value="60" ${acc?.period === 60 ? "selected" : ""}>60s</option>
-      </select>
-    </div>
-    <div class="form-group hotp-field" style="display:none">
-      <label>${t("label.counter")}</label>
-      <input type="number" id="f-counter" value="${acc?.counter || 0}" min="0" />
-    </div>
-  </div>
-  <button class="btn-submit" id="btn-submit">${isEdit ? t("btn.submit.edit") : t("btn.submit.add")}</button>
-</div>
+  </details>
+  <button type="submit" class="btn-submit" id="btn-submit">${isEdit ? t("btn.submit.edit") : t("btn.submit.add")}</button>
+</form>
 
-<div id="tab-url" class="tab-content hidden">
+<form id="tab-url" class="tab-content hidden" autocomplete="off">
   <div class="form-group">
-    <label>${t("label.uri")}</label>
-    <textarea id="f-uri" placeholder="${t("uri.placeholder")}" rows="4"></textarea>
+    <label for="f-uri">${t("label.uri")}</label>
+    <textarea id="f-uri" placeholder="${t("uri.placeholder")}" rows="4" autocapitalize="none" spellcheck="false" required></textarea>
     <span class="field-hint">${t("uri.hint")}</span>
   </div>
-  <button class="btn-submit" id="btn-import-uri">${t("btn.import")}</button>
-</div>
+  <button type="submit" class="btn-submit" id="btn-import-uri">${t("btn.import")}</button>
+</form>
 `;
 
-  content.querySelector("#btn-back")?.addEventListener("click", () => {
-    view = "home";
-    render();
-  });
+  content.querySelector("#btn-back")?.addEventListener("click", () => goTo("home"));
 
   // Tabs
   content.querySelectorAll(".tab-btn").forEach(btn => {
     btn.addEventListener("click", () => {
-      content.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
-      btn.classList.add("active");
+      content.querySelectorAll(".tab-btn").forEach((button) => {
+        button.classList.toggle("active", button === btn);
+        button.setAttribute("aria-pressed", String(button === btn));
+      });
       content.querySelectorAll(".tab-content").forEach(t => t.classList.add("hidden"));
       content.querySelector(`#tab-${btn.dataset.tab}`)?.classList.remove("hidden");
     });
@@ -589,6 +541,9 @@ ${!isEdit ? `<div class="form-tabs">
   // Type toggle (TOTP/HOTP)
   let selectedType = acc?.account_type || "totp";
   function updateTypeFields() {
+    content.querySelectorAll(".type-btn").forEach((button) => {
+      button.setAttribute("aria-pressed", String(button.dataset.type === selectedType));
+    });
     content.querySelectorAll(".totp-field").forEach(el => el.style.display = selectedType === "totp" ? "" : "none");
     content.querySelectorAll(".hotp-field").forEach(el => el.style.display = selectedType === "hotp" ? "" : "none");
   }
@@ -605,6 +560,15 @@ ${!isEdit ? `<div class="form-tabs">
   // Secret validation
   const secretInput = content.querySelector("#f-secret");
   const secretHint = content.querySelector("#secret-hint");
+  content.querySelector("#btn-show-secret").addEventListener("click", (event) => {
+    const button = event.currentTarget;
+    const reveal = secretInput.type === "password";
+    secretInput.type = reveal ? "text" : "password";
+    button.setAttribute("aria-pressed", String(reveal));
+    const label = t(reveal ? "ui.secret.hide" : "ui.secret.show");
+    button.setAttribute("aria-label", label);
+    button.title = label;
+  });
   secretInput?.addEventListener("input", async () => {
     const val = secretInput.value.trim();
     if (!val) { secretHint.textContent = ""; secretHint.className = "field-hint"; return; }
@@ -622,15 +586,18 @@ ${!isEdit ? `<div class="form-tabs">
   });
 
   // Submit manual form
-  content.querySelector("#btn-submit")?.addEventListener("click", async () => {
+  content.querySelector("#tab-manual")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = content.querySelector("#btn-submit");
+    if (button.disabled) return;
     const name = content.querySelector("#f-name").value.trim();
-    const secret = content.querySelector("#f-secret").value.trim().toUpperCase().replace(/\s/g, "");
+    const secret = content.querySelector("#f-secret").value.trim().toUpperCase().replace(/[\s=]/g, "");
     if (!name || !secret) { showAlert(t("alert.name.secret.required")); return; }
-    const valid = await platform.validateSecret(secret);
-    if (!valid) { showAlert(t("alert.invalid.secret")); return; }
+    const counter = selectedType === "hotp" ? Number(content.querySelector("#f-counter").value || "0") : 0;
+    if (!Number.isSafeInteger(counter) || counter < 0) { showAlert(t("ui.invalid.counter")); return; }
 
     const account = {
-      id: isEdit ? editingId : crypto.randomUUID(),
+      id: isEdit ? acc?.id : crypto.randomUUID(),
       name,
       issuer: content.querySelector("#f-issuer").value.trim(),
       secret,
@@ -638,19 +605,47 @@ ${!isEdit ? `<div class="form-tabs">
       digits: parseInt(content.querySelector("#f-digits").value),
       period: parseInt(content.querySelector("#f-period").value),
       account_type: selectedType,
-      counter: selectedType === "hotp" ? parseInt(content.querySelector("#f-counter").value || "0") : 0,
-      icon: null,
+      counter,
     };
 
-    if (isEdit) {
-      const idx = accounts.findIndex(a => a.id === editingId);
-      if (idx >= 0) accounts[idx] = account;
-    } else {
-      accounts.push(account);
+    button.disabled = true;
+    try {
+      if (!await platform.validateSecret(secret)) { showAlert(t("alert.invalid.secret")); return; }
+      if (isEdit) {
+        const changedFields = Object.entries(account).filter(([field, value]) => field !== "id" && value !== acc?.[field]);
+        let notice;
+        await updateAccountState((state) => {
+          const current = state.accounts.find((entry) => entry.id === account.id);
+          if (!current) {
+            notice = "ui.account.missing";
+            return state;
+          }
+          if (changedFields.some(([field, value]) => current[field] !== acc[field] && current[field] !== value)) {
+            notice = "ui.account.changed";
+            return state;
+          }
+          if (!changedFields.length) return state;
+          const next = { ...current, ...Object.fromEntries(changedFields) };
+          return { ...state, accounts: state.accounts.map((entry) => entry === current ? next : entry) };
+        });
+        if (notice) {
+          showAlert(t(notice));
+          if (notice === "ui.account.changed") return;
+        }
+      } else if (!await appendAccounts([account])) {
+        showAlert(t("ui.duplicate"));
+        return;
+      }
+      if (content.isConnected) {
+        homePreferences.favorites = false;
+        homePreferences.query = "";
+        goTo("home");
+      }
+    } catch (error) {
+      reportStorageError(error, t("ui.storage.save.error"));
+    } finally {
+      button.disabled = false;
     }
-    await saveAccounts();
-    view = "home";
-    render();
   });
 
   // QR scan (camera)
@@ -682,83 +677,22 @@ ${!isEdit ? `<div class="form-tabs">
     }
   });
 
-  // URI import
-  content.querySelector("#btn-import-uri")?.addEventListener("click", async () => {
+  content.querySelector("#tab-url")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
     const uri = content.querySelector("#f-uri").value.trim();
     if (!uri) return;
-
-    if (isOktaVerifyUri(uri)) {
-      showActivatingModal("Okta Verify");
-      try {
-        const params = parseOktaVerifyUri(uri);
-        const account = await activateOktaVerify(params);
-        accounts.push(account);
-        await saveAccounts();
-        closeActivatingModal();
-        view = "home";
-        render();
-      } catch (e) {
-        closeActivatingModal();
-        showAlert(t("alert.okta.failed") + e.message);
-      }
-      return;
-    }
-
-    if (isDuoUri(uri)) {
-      showActivatingModal("Duo Mobile");
-      try {
-        const params = parseDuoUri(uri);
-        const account = await activateDuo(params);
-        accounts.push(account);
-        await saveAccounts();
-        closeActivatingModal();
-        view = "home";
-        render();
-      } catch (e) {
-        closeActivatingModal();
-        showAlert(t("alert.duo.failed") + e.message);
-      }
-      return;
-    }
-
-    if (isGoogleMigrationUri(uri)) {
-      try {
-        const imported = parseGoogleMigration(uri);
-        const existing = new Set(accounts.map(a => `${a.issuer}|${a.name}|${a.secret}`));
-        const newAccounts = imported.filter(a => !existing.has(`${a.issuer}|${a.name}|${a.secret}`));
-        if (newAccounts.length === 0) {
-          showAlert(t("alert.import.all.exist", imported.length));
-          return;
-        }
-        accounts.push(...newAccounts);
-        await saveAccounts();
-        view = "home";
-        render();
-        showAlert(t("alert.import.success", newAccounts.length, imported.length - newAccounts.length));
-      } catch (e) {
-        showAlert(t("alert.import.failed") + e.message);
-      }
-      return;
-    }
-
+    const button = content.querySelector("#btn-import-uri");
+    if (button.disabled) return;
+    button.disabled = true;
     try {
-      const account = await platform.parseOtpauthUri(uri);
-      accounts.push(account);
-      await saveAccounts();
-      view = "home";
-      render();
-    } catch (e) {
-      showAlert(t("alert.parse.failed") + e);
+      await handleScannedText(uri);
+    } finally {
+      button.disabled = false;
     }
   });
 }
 
 // ── QR Modals ─────────────────────────────────────────────────────────────
-function closeModal() {
-  platform.stopScanner();
-  document.querySelector(".modal-overlay")?.remove();
-}
-
 function showActivatingModal(service) {
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
@@ -781,267 +715,220 @@ function closeActivatingModal() {
 }
 
 function showScannerModal() {
-  const overlay = document.createElement("div");
-  overlay.className = "modal-overlay";
-  overlay.innerHTML = `
-<div class="modal">
-  <div class="modal-header">
-    <span class="modal-title">${t("modal.scan.title")}</span>
-    <button class="modal-close" id="modal-close">✕</button>
-  </div>
-  <div id="qr-reader"></div>
-  <p class="modal-hint">${t("modal.scan.hint")}</p>
-</div>`;
-  document.body.appendChild(overlay);
-
-  overlay.addEventListener("click", (e) => { if (e.target === overlay) closeModal(); });
-  overlay.querySelector("#modal-close").addEventListener("click", closeModal);
-
+  const controller = new AbortController();
+  const dialog = openDialog(t("modal.scan.title"), `
+    <div id="qr-reader"></div>
+    <p class="modal-hint" id="scanner-status" role="status">${t("ui.camera.starting")}</p>`);
+  const finish = (text) => {
+    dialog.close();
+    handleScannedText(text);
+  };
+  dialog.addEventListener("close", () => {
+    controller.abort();
+    platform.stopScanner();
+  }, { once: true });
   platform.startScanner("qr-reader", {
-    onSuccess: (uri) => { closeModal(); handleScannedText(uri); },
-    onOkta: (text) => { closeModal(); handleScannedText(text); },
-    onDuo: (text) => { closeModal(); handleScannedText(text); },
-    onGoogleMigration: (text) => { closeModal(); handleScannedText(text); },
-    onUnsupported: () => { closeModal(); showAlert(t("alert.unsupported.qr")); },
-  }).catch((e) => {
-    closeModal();
-    const denied = String(e).includes("NotAllowedError") || String(e).includes("Permission");
-    showAlert(denied ? t("alert.camera.denied") : t("alert.camera.failed") + e);
+    onSuccess: finish,
+    onOkta: finish,
+    onDuo: finish,
+    onGoogleMigration: finish,
+    onUnsupported: () => { dialog.close(); showAlert(t("alert.unsupported.qr")); },
+  }, controller.signal).then(() => {
+    if (dialog.open) dialog.querySelector("#scanner-status").textContent = t("modal.scan.hint");
+  }).catch((error) => {
+    if (!dialog.open) return;
+    dialog.close();
+    const denied = /NotAllowedError|Permission/i.test(String(error));
+    showAlert(denied ? t("alert.camera.denied") : t("ui.camera.failed"));
   });
 }
 
-async function showQrModal(acc) {
+async function showQrModal(account) {
   try {
-    const dataUrl = await platform.generateQrDataUrl(acc);
-    const overlay = document.createElement("div");
-    overlay.className = "modal-overlay";
-    overlay.innerHTML = `
-<div class="modal">
-  <div class="modal-header">
-    <span class="modal-title">${t("modal.export.qr")}</span>
-    <button class="modal-close" id="modal-close">✕</button>
-  </div>
-  <img class="qr-image" src="${dataUrl}" alt="QR Code" />
-  <div class="qr-info">
-    <span class="qr-issuer">${esc(acc.issuer || t("unknown.service"))}</span>
-    <span class="qr-name">${esc(acc.name)}</span>
-  </div>
-</div>`;
-    document.body.appendChild(overlay);
-    overlay.addEventListener("click", (e) => { if (e.target === overlay) closeModal(); });
-    overlay.querySelector("#modal-close").addEventListener("click", closeModal);
-  } catch (e) {
-    showAlert(t("alert.qr.failed") + e);
+    const dataUrl = await platform.generateQrDataUrl(account);
+    if (vaultLocked || view !== "home") return;
+    openDialog(t("modal.export.qr"), `
+      <img class="qr-image" src="${dataUrl}" alt="${t("modal.export.qr")}" />
+      <div class="qr-info">
+        <span class="qr-issuer">${esc(account.issuer || t("unknown.service"))}</span>
+        <span class="qr-name">${esc(account.name)}</span>
+      </div>`);
+  } catch {
+    showAlert(t("alert.qr.failed").trim().replace(/[:：]$/, ""));
   }
 }
 
-async function showMigrationExportModal() {
-  try {
-    // ── Step 1: Account selection ──
-    const selected = new Set(accounts.map(a => a.id));
-    const overlay = document.createElement("div");
-    overlay.className = "modal-overlay";
-
-    function renderSelection() {
-      const allSelected = selected.size === accounts.length;
-      overlay.innerHTML = `
-<div class="modal export-select-modal">
-  <div class="modal-header">
-    <span class="modal-title">${t("modal.export.select")}</span>
-    <button class="modal-close" id="modal-close">✕</button>
-  </div>
-  <div class="export-select-toolbar">
-    <button class="btn-toggle-all" id="btn-toggle-all">${allSelected ? t("export.deselect.all") : t("export.select.all")}</button>
-    <span class="export-count">${t("export.selected.count", selected.size)}</span>
-  </div>
-  <div class="export-select-list">
-    ${accounts.map(acc => {
-      const checked = selected.has(acc.id);
-      const initials = (acc.issuer || acc.name || "?").slice(0, 2).toUpperCase();
-      const color = stringToColor(acc.issuer + acc.name);
-      return `
-    <label class="export-select-item${checked ? " checked" : ""}" data-id="${acc.id}">
-      <input type="checkbox" ${checked ? "checked" : ""} />
-      <div class="avatar-sm" style="background:${color}">${getProviderIcon(acc.issuer) || initials}</div>
-      <div class="export-item-info">
-        <span class="export-item-issuer">${esc(acc.issuer || t("unknown.service"))}</span>
-        <span class="export-item-name">${esc(acc.name)}</span>
+function showMigrationExportModal() {
+  const candidates = [...accounts];
+  if (!candidates.length) return;
+  const dialog = openDialog(t("modal.export.select"), `
+    <form id="migration-selection" class="export-select-modal">
+      <div class="export-select-toolbar">
+        <button type="button" class="button-secondary" id="btn-toggle-all">${t("export.deselect.all")}</button>
+        <span class="export-count" role="status"></span>
       </div>
-    </label>`;
-    }).join("")}
-  </div>
-  <button class="btn-primary export-confirm" id="btn-export-confirm">${t("export.confirm")} (${selected.size})</button>
-</div>`;
+      <div class="export-select-list">
+        ${candidates.map((account) => {
+          const name = account.issuer || account.name || t("unknown.service");
+          return `<label class="export-select-item checked">
+            <input type="checkbox" value="${esc(account.id)}" checked />
+            <span class="avatar-sm" style="background:${stringToColor(name)}">${getProviderIcon(account.issuer) || esc(Array.from(name).slice(0, 2).join("").toUpperCase())}</span>
+            <span class="export-item-info">
+              <span class="export-item-issuer">${esc(name)}</span>
+              <span class="export-item-name">${esc(account.name)}</span>
+            </span>
+          </label>`;
+        }).join("")}
+      </div>
+      <p class="backup-status export-error" role="status" data-tone="error"></p>
+      <button class="button-primary export-confirm" type="submit">${t("export.confirm")}</button>
+    </form>`);
+  const checkboxes = [...dialog.querySelectorAll('input[type="checkbox"]')];
+  const form = dialog.querySelector("form");
+  const toggle = form.querySelector("#btn-toggle-all");
+  const button = form.querySelector('[type="submit"]');
+  const count = form.querySelector(".export-count");
 
-      overlay.addEventListener("click", (e) => { if (e.target === overlay) closeModal(); });
-      overlay.querySelector("#modal-close").addEventListener("click", closeModal);
-
-      overlay.querySelector("#btn-toggle-all").addEventListener("click", () => {
-        if (selected.size === accounts.length) {
-          selected.clear();
-        } else {
-          accounts.forEach(a => selected.add(a.id));
-        }
-        renderSelection();
-      });
-
-      overlay.querySelectorAll(".export-select-item").forEach(item => {
-        const cb = item.querySelector("input[type=checkbox]");
-        cb.addEventListener("change", () => {
-          const id = item.dataset.id;
-          if (cb.checked) selected.add(id); else selected.delete(id);
-          renderSelection();
-        });
-      });
-
-      overlay.querySelector("#btn-export-confirm").addEventListener("click", () => {
-        if (selected.size === 0) { showAlert(t("export.no.selection")); return; }
-        const selectedAccounts = accounts.filter(a => selected.has(a.id));
-        showMigrationQrPages(selectedAccounts, overlay);
-      });
-    }
-
-    document.body.appendChild(overlay);
-    renderSelection();
-  } catch (e) {
-    showAlert(t("alert.export.failed") + e);
+  function updateSelection() {
+    const selected = checkboxes.filter((checkbox) => checkbox.checked).length;
+    checkboxes.forEach((checkbox) => checkbox.closest("label").classList.toggle("checked", checkbox.checked));
+    toggle.textContent = t(selected === candidates.length ? "export.deselect.all" : "export.select.all");
+    count.textContent = t("export.selected.count", selected);
+    button.disabled = !selected;
   }
-}
-
-// ── Step 2: Show QR code pages for selected accounts ──
-async function showMigrationQrPages(selectedAccounts, overlay) {
-  try {
-    const qrUrls = await platform.generateMigrationQrDataUrls(selectedAccounts);
-    const total = qrUrls.length;
-    let current = 0;
-
-    function renderPage() {
-      overlay.innerHTML = `
-<div class="modal">
-  <div class="modal-header">
-    <span class="modal-title">${t("modal.export.migration")}</span>
-    <button class="modal-close" id="modal-close">✕</button>
-  </div>
-  <img class="qr-image" src="${qrUrls[current]}" alt="Migration QR" />
-  ${total > 1 ? `
-  <div class="migration-pager">
-    <button class="btn-page btn-prev" id="btn-prev" ${current === 0 ? "disabled" : ""}>‹</button>
-    <span class="page-info">${current + 1} / ${total}</span>
-    <button class="btn-page btn-next" id="btn-next" ${current === total - 1 ? "disabled" : ""}>›</button>
-  </div>` : ""}
-  <p class="modal-hint">${t("modal.migration.hint", total)}</p>
-  <p class="modal-hint" style="margin-top:4px;font-size:10px;opacity:0.6">${t("modal.migration.count", selectedAccounts.length)}</p>
-</div>`;
-
-      overlay.addEventListener("click", (e) => { if (e.target === overlay) closeModal(); });
-      overlay.querySelector("#modal-close").addEventListener("click", closeModal);
-
-      if (total > 1) {
-        overlay.querySelector("#btn-prev")?.addEventListener("click", () => {
-          if (current > 0) { current--; renderPage(); }
-        });
-        overlay.querySelector("#btn-next")?.addEventListener("click", () => {
-          if (current < total - 1) { current++; renderPage(); }
-        });
-      }
-    }
-
-    renderPage();
-  } catch (e) {
-    showAlert(t("alert.export.failed") + e);
-  }
-}
-
-// ── Actions ────────────────────────────────────────────────────────────────
-async function refreshHotpCode(id) {
-  const acc = accounts.find(a => a.id === id);
-  if (!acc || acc.account_type !== "hotp") return;
-  acc.counter = (acc.counter || 0) + 1;
-  await saveAccounts();
-  try {
-    const result = await platform.generateHotp(acc);
-    const el = document.querySelector(`[data-id="${id}"]`);
-    if (!el) return;
-    const codeEl = el.querySelector(".code");
-    if (codeEl) {
-      const formatted = result.code.length === 6
-        ? result.code.slice(0, 3) + " " + result.code.slice(3)
-        : result.code;
-      codeEl.textContent = formatted;
-    }
-  } catch (e) { console.error("HOTP refresh error", e); }
-}
-
-async function copyCode(acc) {
-  try {
-    const result = acc.account_type === "hotp"
-      ? await platform.generateHotp(acc)
-      : await platform.generateTotp(acc);
-    await platform.copyText(result.code);
-    const btn = document.querySelector(`[data-id="${acc.id}"] .btn-copy`);
-    if (btn) {
-      const orig = btn.textContent;
-      btn.textContent = t("copied");
-      btn.classList.add("copied");
-      setTimeout(() => { btn.classList.remove("copied"); }, 1500);
-    }
-  } catch (e) { console.error(e); }
-}
-
-async function deleteAccount(id) {
-  if (!await showConfirm(t("confirm.delete.account"))) return;
-  accounts = accounts.filter(a => a.id !== id);
-  await saveAccounts();
-  render();
-}
-
-// ── Helpers ────────────────────────────────────────────────────────────────
-function showAlert(msg) {
-  const overlay = document.createElement("div");
-  overlay.className = "modal-overlay";
-  overlay.innerHTML = `
-<div class="modal">
-  <div class="modal-header">
-    <span class="modal-title">${t("app.name") || ""}</span>
-    <button class="modal-close" id="modal-close">&times;</button>
-  </div>
-  <div style="font-size:13px;color:var(--text);word-break:break-word;white-space:pre-wrap">${esc(String(msg))}</div>
-  <button class="btn-submit" id="alert-ok" style="margin-top:4px">OK</button>
-</div>`;
-  document.body.appendChild(overlay);
-  const close = () => overlay.remove();
-  overlay.querySelector("#modal-close").addEventListener("click", close);
-  overlay.querySelector("#alert-ok").addEventListener("click", close);
-  overlay.addEventListener("click", (e) => { if (e.target === overlay) close(); });
-}
-
-function showConfirm(msg) {
-  return new Promise((resolve) => {
-    const overlay = document.createElement("div");
-    overlay.className = "modal-overlay";
-    overlay.innerHTML = `
-<div class="modal">
-  <div class="modal-header">
-    <span class="modal-title">${t("app.name") || ""}</span>
-    <button class="modal-close" id="modal-close">&times;</button>
-  </div>
-  <div style="font-size:13px;color:var(--text);word-break:break-word;white-space:pre-wrap">${esc(String(msg))}</div>
-  <div style="display:flex;gap:8px;margin-top:4px">
-    <button class="btn-submit" id="confirm-cancel" style="flex:1;background:var(--bg3);color:var(--text2)">${getLang() === "zh-CN" ? "取消" : "Cancel"}</button>
-    <button class="btn-submit" id="confirm-ok" style="flex:1">${getLang() === "zh-CN" ? "确定" : "OK"}</button>
-  </div>
-</div>`;
-    document.body.appendChild(overlay);
-    const close = (val) => { overlay.remove(); resolve(val); };
-    overlay.querySelector("#modal-close").addEventListener("click", () => close(false));
-    overlay.querySelector("#confirm-cancel").addEventListener("click", () => close(false));
-    overlay.querySelector("#confirm-ok").addEventListener("click", () => close(true));
-    overlay.addEventListener("click", (e) => { if (e.target === overlay) close(false); });
+  toggle.addEventListener("click", () => {
+    const all = !checkboxes.every((checkbox) => checkbox.checked);
+    checkboxes.forEach((checkbox) => { checkbox.checked = all; });
+    updateSelection();
   });
+  form.addEventListener("change", updateSelection);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (button.disabled) return;
+    button.disabled = true;
+    toggle.disabled = true;
+    checkboxes.forEach((checkbox) => { checkbox.disabled = true; });
+    const selected = new Set(checkboxes.filter((checkbox) => checkbox.checked).map((checkbox) => checkbox.value));
+    const selectedAccounts = candidates.filter((account) => selected.has(account.id));
+    try {
+      const qrUrls = await platform.generateMigrationQrDataUrls(selectedAccounts);
+      if (dialog.open) renderMigrationQrPages(dialog, form, qrUrls, selectedAccounts.length);
+    } catch {
+      form.querySelector(".export-error").textContent = t("alert.export.failed").trim().replace(/[:：]$/, "");
+      button.disabled = toggle.disabled = false;
+      checkboxes.forEach((checkbox) => { checkbox.disabled = false; });
+    }
+  });
+  updateSelection();
 }
 
-function esc(s) {
-  return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+function renderMigrationQrPages(dialog, form, urls, accountCount) {
+  const title = t("modal.export.migration");
+  dialog.setAttribute("aria-label", title);
+  dialog.querySelector("h2").textContent = title;
+  const pager = document.createElement("div");
+  pager.innerHTML = `
+    <img class="qr-image" alt="${title}" />
+    <div class="migration-pager" ${urls.length <= 1 ? "hidden" : ""}>
+      <button class="btn-page" type="button" data-direction="-1" aria-label="${t("ui.previous")}">&lsaquo;</button>
+      <span class="page-info" role="status"></span>
+      <button class="btn-page" type="button" data-direction="1" aria-label="${t("ui.next")}">&rsaquo;</button>
+    </div>
+    <p class="modal-hint">${t("modal.migration.hint", urls.length)}</p>
+    <p class="modal-hint">${t("modal.migration.count", accountCount)}</p>`;
+  form.replaceWith(pager);
+  const image = pager.querySelector("img");
+  const previous = pager.querySelector('[data-direction="-1"]');
+  const next = pager.querySelector('[data-direction="1"]');
+  let index = 0;
+  function showPage() {
+    image.src = urls[index];
+    previous.disabled = index === 0;
+    next.disabled = index === urls.length - 1;
+    pager.querySelector(".page-info").textContent = `${index + 1} / ${urls.length}`;
+  }
+  previous.addEventListener("click", () => { index--; showPage(); });
+  next.addEventListener("click", () => { index++; showPage(); });
+  showPage();
+  (next.disabled ? dialog.querySelector("[data-close-dialog]") : next).focus();
+}
+
+async function refreshHotpCode(account) {
+  try {
+    await updateAccountState((state) => {
+      const current = state.accounts.find((entry) => entry.id === account.id);
+      if (!current || current.account_type !== "hotp") return state;
+      const counter = (current.counter || 0) + 1;
+      if (!Number.isSafeInteger(counter)) throw new RangeError("HOTP counter overflow");
+      return {
+        ...state,
+        accounts: state.accounts.map((entry) => entry === current ? { ...current, counter } : entry),
+      };
+    });
+  } catch (error) {
+    reportStorageError(error, t("ui.invalid.counter"));
+  }
+}
+
+async function copyCode(account) {
+  const current = accounts.find((entry) => entry.id === account.id);
+  if (!current) return false;
+  const pending = current.account_type === "hotp" ? platform.generateHotp(current) : platform.generateTotp(current);
+  const code = pending.then((result) => result.code);
+  try {
+    await platform.copyText(code);
+    notify(t("ui.copied"));
+    return true;
+  } catch {
+    const generated = await code.then(() => true, () => false);
+    notify(t(generated ? "ui.copy.failed" : "ui.invalid.otp"), "error");
+    return false;
+  }
+}
+
+async function toggleFavorite(account) {
+  try {
+    await updateAccountState((state) => {
+      const current = state.accounts.find((entry) => entry.id === account.id);
+      if (!current) return state;
+      return {
+        ...state,
+        accounts: state.accounts.map((entry) => entry === current ? { ...current, favorite: !current.favorite } : entry),
+      };
+    });
+  } catch (error) {
+    reportStorageError(error, t("ui.storage.save.error"));
+  }
+}
+
+async function deleteAccount(account) {
+  if (!await showConfirm(t("ui.delete.account", account.issuer || account.name || t("unknown.service")))) return;
+  try {
+    await updateAccountState((state) => ({ ...state, accounts: state.accounts.filter((entry) => entry.id !== account.id) }));
+  } catch (error) {
+    reportStorageError(error, t("ui.storage.save.error"));
+  }
+}
+
+function showAlert(message) {
+  const dialog = openDialog(t("app.name"), `
+    <p class="dialog-message">${esc(String(message))}</p>
+    <form method="dialog" class="dialog-actions">
+      <button class="button-primary" autofocus>${t("ui.ok")}</button>
+    </form>`);
+  return dialog;
+}
+
+function showConfirm(message) {
+  return new Promise((resolve) => {
+    const dialog = openDialog(t("app.name"), `
+      <p class="dialog-message">${esc(String(message))}</p>
+      <form method="dialog" class="dialog-actions">
+        <button class="button-secondary" value="cancel" autofocus>${t("ui.cancel")}</button>
+        <button class="button-primary" value="ok">${t("ui.ok")}</button>
+      </form>`);
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "ok"), { once: true });
+  });
 }
 
 function stringToColor(str) {
@@ -1065,113 +952,72 @@ function getProviderIcon(issuer) {
 
 function renderPasskeys(shell) {
   const content = shell.querySelector("#main-content");
-  const passkeys = getPasskeys();
-
+  let passkeys;
+  try {
+    passkeys = getPasskeys();
+    if (!Array.isArray(passkeys)) throw new TypeError("Invalid passkey storage");
+  } catch {
+    content.innerHTML = `<div class="empty account-empty" role="alert">${t("ui.passkeys.load-error")}</div>`;
+    return;
+  }
   content.innerHTML = `
-<div class="nav-tabs">
-  <button class="nav-btn" data-nav="otp">
-    <svg width="14" height="14" viewBox="0 0 512 512"><defs><linearGradient id="oti" x1=".5" y1="0" x2=".5" y2="1"><stop offset="0%" stop-color="#34d399"/><stop offset="100%" stop-color="#059669"/></linearGradient></defs><path d="M256 80 L110 148 V280 C110 378 256 452 256 452 S402 378 402 280 V148 Z" fill="#10b981" fill-opacity=".10"/><path d="M256 80 L110 148 V280 C110 378 256 452 256 452 S402 378 402 280 V148 Z" fill="none" stroke="url(#oti)" stroke-width="12" stroke-linejoin="round"/><path d="M224 253 V230 A32 32 0 0 1 288 230 V253" fill="none" stroke="url(#oti)" stroke-width="14" stroke-linecap="round"/><rect x="202" y="253" width="108" height="82" rx="12" fill="url(#oti)"/><circle cx="256" cy="284" r="14" fill="var(--bg2)"/><path d="M248 292 L256 323 L264 292 Z" fill="var(--bg2)"/></svg>
-    ${t("nav.otp")}
-  </button>
-  <button class="nav-btn active" data-nav="passkeys">
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
-    ${t("nav.passkey")}
-  </button>
-</div>
-<div class="toolbar">
-  <div class="search-wrap" style="flex:1">
-    <span style="font-size:13px;font-weight:600;color:var(--text)">${t("nav.passkey")}</span>
-  </div>
-  ${isPushSupported() ? `<button class="btn-export" id="btn-push-settings" title="${t("push.settings")}">
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-      <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>
-    </svg>
-  </button>` : ""}
-  <button class="btn-add" id="btn-add-passkey" title="${t("passkey.add.btn")}">
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-      <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
-    </svg>
-  </button>
-</div>
-<div class="accounts-list">
-  ${passkeys.length === 0 ? `
-  <div class="empty">
-    <div class="empty-icon">
-      <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2">
-        <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/>
-      </svg>
-    </div>
-    <p class="empty-title">${t("passkey.empty.title")}</p>
-    <p class="empty-sub">${t("passkey.empty.sub")}</p>
-  </div>` : passkeys.map(pk => `
-  <div class="account-card passkey-card" data-pk-id="${pk.id}">
-    <div class="card-left">
-      <div class="avatar" style="background:#6366f1">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+    <header class="page-heading passkeys-heading">
+      <h1 tabindex="-1">${t("ui.passkeys")}</h1>
+      <div class="backup-actions">
+        ${isPushSupported() ? `<button class="icon-button export-button" id="btn-push-settings"
+          aria-label="${t("push.settings")}" title="${t("push.settings")}">${icon("bell", 18)}</button>` : ""}
+        ${passkeys.length ? `<button type="button" class="button-primary" data-pk-action="add">${icon("plus", 18)} ${t("passkey.add.btn")}</button>` : ""}
       </div>
-      <div class="card-info">
-        <span class="card-issuer">${esc(pk.rpName || pk.rpId)}</span>
-        <span class="card-name">${esc(pk.userName)}</span>
-      </div>
-    </div>
-    <div class="card-right">
-      <span class="passkey-date">${new Date(pk.createdAt).toLocaleDateString()}</span>
-      <div class="card-actions" style="opacity:1">
-        <button class="btn-icon btn-pk-sign" title="${t("sign.verify")}" data-pk-id="${pk.id}">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M20 6L9 17l-5-5"/>
-          </svg>
-        </button>
-        <button class="btn-icon btn-delete btn-pk-delete" title="${t("delete")}" data-pk-id="${pk.id}">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
-            <path d="M10 11v6"/><path d="M14 11v6"/>
-          </svg>
-        </button>
-      </div>
-    </div>
-  </div>`).join("")}
-</div>`;
-
-  content.querySelectorAll(".nav-btn").forEach(btn => {
-    btn.addEventListener("click", () => {
-      if (btn.dataset.nav === "otp") { view = "home"; render(); }
-    });
-  });
-
-  content.querySelector("#btn-push-settings")?.addEventListener("click", () => {
-    view = "push-settings";
-    render();
-  });
-
-  content.querySelector("#btn-add-passkey")?.addEventListener("click", () => {
-    if (!hasMasterPassword()) {
-      showSetMasterPasswordModal(() => { view = "add-passkey"; render(); });
-    } else {
-      view = "add-passkey";
-      render();
+    </header>
+    <div class="accounts-list otp-grid">
+      ${passkeys.length ? passkeys.map((passkey) => {
+        const name = esc(passkey.rpName || passkey.rpId);
+        const username = esc(passkey.userName);
+        return `<article class="account-card otp-card passkey-card" data-pk-id="${esc(passkey.id)}">
+          <div class="otp-card-header">
+            <span class="panel-icon">${icon("key", 19)}</span>
+            <div class="otp-identity"><h2 title="${name}">${name}</h2><p title="${username}">${username}</p></div>
+            <button class="icon-button danger-action" type="button" data-pk-action="delete"
+              title="${t("delete")}" aria-label="${t("delete")}">${icon("trash", 17)}</button>
+          </div>
+          <div class="passkey-footer">
+            <time datetime="${esc(passkey.createdAt)}">${new Date(passkey.createdAt).toLocaleDateString(getLang() === "zh" ? "zh-CN" : "en-US")}</time>
+            <button class="button-secondary" type="button" data-pk-action="sign">${icon("check", 15)} ${t("sign.verify")}</button>
+          </div>
+        </article>`;
+      }).join("") : `
+        <div class="empty account-empty">
+          <div class="empty-symbol">${icon("key", 28)}</div>
+          <h2>${t("passkey.empty.title")}</h2>
+          <p>${t("ui.passkeys.empty.detail")}</p>
+          <button type="button" class="button-primary" data-pk-action="add">${icon("plus", 17)} ${t("passkey.add.btn")}</button>
+        </div>`}
+    </div>`;
+  content.querySelector("#btn-push-settings")?.addEventListener("click", () => goTo("push-settings"));
+  content.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-pk-action]");
+    if (!button) return;
+    const action = button.dataset.pkAction;
+    const id = button.closest("[data-pk-id]")?.dataset.pkId;
+    if (action === "add") {
+      if (hasMasterPassword()) goTo("add-passkey");
+      else showSetMasterPasswordModal(() => goTo("add-passkey"));
+    } else if (action === "sign") {
+      showSignChallengeModal(id);
+    } else if (action === "delete" && await showConfirm(t("confirm.delete.passkey"))) {
+      try {
+        deletePasskey(id);
+        if (content.isConnected) render();
+      } catch {
+        showAlert(t("ui.storage.save.error"));
+      }
     }
-  });
-
-  content.querySelectorAll(".btn-pk-delete").forEach(btn => {
-    btn.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      if (!await showConfirm(t("confirm.delete.passkey"))) return;
-      deletePasskey(btn.dataset.pkId);
-      render();
-    });
-  });
-
-  content.querySelectorAll(".btn-pk-sign").forEach(btn => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      showSignChallengeModal(btn.dataset.pkId);
-    });
   });
 }
 
 function renderAddPasskey(shell) {
   const content = shell.querySelector("#main-content");
+  content.classList.add("editor-page");
 
   content.innerHTML = `
 <div class="form-header">
@@ -1182,32 +1028,33 @@ function renderAddPasskey(shell) {
   </button>
   <h2 class="form-title">${t("passkey.add.title")}</h2>
 </div>
-<div class="tab-content">
+<form class="tab-content" id="add-passkey-form" novalidate>
   <div class="form-group">
-    <label>${t("label.rpid")}</label>
+    <label for="pk-rpid">${t("label.rpid")}</label>
     <input type="text" id="pk-rpid" placeholder="example.com" />
   </div>
   <div class="form-group">
-    <label>${t("label.rpname")}</label>
+    <label for="pk-rpname">${t("label.rpname")}</label>
     <input type="text" id="pk-rpname" placeholder="Example Service" />
   </div>
   <div class="form-group">
-    <label>${t("label.username")}</label>
+    <label for="pk-user">${t("label.username")}</label>
     <input type="text" id="pk-user" placeholder="user@example.com" />
   </div>
   <div class="form-group">
-    <label>${t("label.displayname")}</label>
+    <label for="pk-displayname">${t("label.displayname")}</label>
     <input type="text" id="pk-displayname" placeholder="${t("displayname.placeholder")}" />
   </div>
-  <button class="btn-submit" id="btn-create-passkey">${t("btn.create.passkey")}</button>
-</div>`;
+  <button type="submit" class="btn-submit" id="btn-create-passkey">${t("btn.create.passkey")}</button>
+</form>`;
 
   content.querySelector("#btn-back")?.addEventListener("click", () => {
     view = "passkeys";
     render();
   });
 
-  content.querySelector("#btn-create-passkey")?.addEventListener("click", async () => {
+  content.querySelector("#add-passkey-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
     const rpId = content.querySelector("#pk-rpid").value.trim();
     const rpName = content.querySelector("#pk-rpname").value.trim() || rpId;
     const userName = content.querySelector("#pk-user").value.trim();
@@ -1498,582 +1345,56 @@ function showPushApprovalModal(data) {
   });
 }
 
-// ── CSS ────────────────────────────────────────────────────────────────────
-const css = `
-  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-
-  :root {
-    --bg: #0d1117;
-    --bg2: #161b22;
-    --bg3: #21262d;
-    --border: rgba(255,255,255,0.07);
-    --text: #e6edf3;
-    --text2: #7d8590;
-    --accent: #10b981;
-    --accent2: #059669;
-    --danger: #ef4444;
-    --radius: 12px;
-    --font-mono: 'JetBrains Mono', monospace;
-    --font: 'Inter', system-ui, sans-serif;
-    --timer-ok: #10b981;
-    --timer-warn: #f59e0b;
-    --timer-danger: #ef4444;
-    --ring-bg: rgba(255,255,255,0.08);
-    --ring-text: rgba(255,255,255,0.5);
-    --qr-dark: #e6edf3;
-    --qr-light: #161b22;
-    --shadow: rgba(0,0,0,0.6);
-    --badge-hotp-bg: rgba(245,158,11,0.2);
-    --badge-hotp-text: #f59e0b;
-    --card-hover-border: rgba(16,185,129,0.3);
-    --copy-hover-bg: rgba(16,185,129,0.1);
-    --modal-overlay: rgba(0,0,0,0.75);
-  }
-
-  [data-theme="light"] {
-    --bg: #ffffff;
-    --bg2: #f6f8fa;
-    --bg3: #e8ebef;
-    --border: rgba(0,0,0,0.1);
-    --text: #1f2328;
-    --text2: #656d76;
-    --accent: #059669;
-    --accent2: #047857;
-    --danger: #dc2626;
-    --timer-ok: #059669;
-    --timer-warn: #d97706;
-    --timer-danger: #dc2626;
-    --ring-bg: rgba(0,0,0,0.1);
-    --ring-text: rgba(0,0,0,0.4);
-    --qr-dark: #1f2328;
-    --qr-light: #ffffff;
-    --shadow: rgba(0,0,0,0.12);
-    --badge-hotp-bg: rgba(217,119,6,0.15);
-    --badge-hotp-text: #b45309;
-    --card-hover-border: rgba(5,150,105,0.3);
-    --copy-hover-bg: rgba(5,150,105,0.1);
-    --modal-overlay: rgba(0,0,0,0.5);
-  }
-
-  html, body {
-    width: 100%; height: 100%;
-    background: transparent;
-    color: var(--text);
-    font-family: var(--font);
-    font-size: 13px;
-    -webkit-font-smoothing: antialiased;
-    user-select: none;
-    overflow: hidden;
-  }
-
-  #app { width: 100%; height: 100vh; }
-
-  .shell {
-    display: flex; flex-direction: column;
-    width: 100%; height: 100vh;
-    background: var(--bg);
-    border: none;
-    border-radius: 0;
-    overflow: hidden;
-    box-shadow: none;
-  }
-
-  /* Titlebar */
-  .titlebar {
-    display: flex; align-items: center; justify-content: space-between;
-    height: 40px; padding: 0 12px;
-    background: var(--bg2);
-    border-bottom: 1px solid var(--border);
-    cursor: default;
-    flex-shrink: 0;
-  }
-  .titlebar-title {
-    display: flex; align-items: center; gap: 7px;
-    font-size: 12px; font-weight: 600;
-    color: var(--text2);
-    letter-spacing: 0.02em;
-  }
-  .titlebar-actions { display: flex; gap: 2px; margin-left: auto; margin-right: 8px; }
-  .titlebar-actions .tb-btn { font-size: 10px; font-weight: 700; letter-spacing: 0.03em; }
-  .titlebar-controls { display: flex; gap: 4px; }
-  .tb-btn {
-    width: 28px; height: 22px;
-    background: transparent; border: none;
-    color: var(--text2); cursor: pointer;
-    border-radius: 5px; font-size: 11px;
-    display: flex; align-items: center; justify-content: center;
-    transition: background 0.15s, color 0.15s;
-  }
-  .tb-btn:hover { background: var(--bg3); color: var(--text); }
-  .tb-btn.close:hover { background: var(--danger); color: #fff; }
-
-  /* Content */
-  .content {
-    flex: 1; overflow-y: auto; overflow-x: hidden;
-    padding: 12px;
-    scrollbar-width: thin;
-    scrollbar-color: var(--bg3) transparent;
-  }
-
-  /* Toolbar */
-  .toolbar {
-    display: flex; align-items: center; gap: 8px;
-    margin-bottom: 12px;
-  }
-  .search-wrap {
-    flex: 1; position: relative;
-    display: flex; align-items: center;
-  }
-  .search-icon {
-    position: absolute; left: 10px;
-    color: var(--text2); pointer-events: none;
-  }
-  .search {
-    width: 100%; padding: 8px 10px 8px 32px;
-    background: var(--bg2); border: 1px solid var(--border);
-    border-radius: 8px; color: var(--text);
-    font-size: 12px; outline: none;
-    transition: border-color 0.2s;
-    font-family: var(--font);
-  }
-  .search:focus { border-color: var(--accent); }
-  .btn-add {
-    width: 36px; height: 36px;
-    background: var(--accent); border: none;
-    border-radius: 8px; color: #fff;
-    cursor: pointer; display: flex; align-items: center; justify-content: center;
-    transition: background 0.15s, transform 0.1s;
-    flex-shrink: 0;
-  }
-  .btn-add:hover { background: var(--accent2); transform: scale(1.05); }
-  .btn-add:active { transform: scale(0.95); }
-
-  .btn-export {
-    width: 36px; height: 36px;
-    background: var(--bg2); border: 1px solid var(--border);
-    border-radius: 8px; color: var(--text2);
-    cursor: pointer; display: flex; align-items: center; justify-content: center;
-    transition: all 0.15s;
-    flex-shrink: 0;
-  }
-  .btn-export:hover { border-color: var(--accent); color: var(--accent); }
-
-  .migration-pager {
-    display: flex; align-items: center; justify-content: center;
-    gap: 16px; margin-top: 12px;
-  }
-  .btn-page {
-    width: 32px; height: 32px; border-radius: 8px;
-    background: var(--bg3); border: 1px solid var(--border);
-    color: var(--text); cursor: pointer; font-size: 16px;
-    display: flex; align-items: center; justify-content: center;
-    transition: all 0.15s;
-  }
-  .btn-page:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
-  .btn-page:disabled { opacity: 0.3; cursor: not-allowed; }
-  .page-info { font-size: 12px; color: var(--text2); font-weight: 600; }
-
-  /* Export selection */
-  .export-select-modal { max-height: 80vh; display: flex; flex-direction: column; }
-  .export-select-toolbar {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 0 4px; margin-bottom: 8px;
-  }
-  .btn-toggle-all {
-    background: transparent; border: 1px solid var(--border);
-    color: var(--text2); font-size: 11px; padding: 4px 10px;
-    border-radius: 6px; cursor: pointer; transition: all 0.15s;
-  }
-  .btn-toggle-all:hover { border-color: var(--accent); color: var(--accent); }
-  .export-count { font-size: 11px; color: var(--text2); }
-  .export-select-list {
-    flex: 1; overflow-y: auto; max-height: 45vh;
-    display: flex; flex-direction: column; gap: 4px;
-    scrollbar-width: thin; scrollbar-color: var(--bg3) transparent;
-    padding: 2px 0;
-  }
-  .export-select-item {
-    display: flex; align-items: center; gap: 10px;
-    padding: 8px 10px; border-radius: 8px; cursor: pointer;
-    border: 1px solid transparent; transition: all 0.15s;
-    user-select: none;
-  }
-  .export-select-item:hover { background: var(--bg3); }
-  .export-select-item.checked { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
-  .export-select-item input[type=checkbox] {
-    width: 16px; height: 16px; accent-color: var(--accent);
-    flex-shrink: 0; cursor: pointer;
-  }
-  .avatar-sm {
-    width: 28px; height: 28px; border-radius: 6px; flex-shrink: 0;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 10px; font-weight: 700; color: #fff;
-  }
-  .avatar-sm svg { width: 14px; height: 14px; }
-  .export-item-info { display: flex; flex-direction: column; min-width: 0; }
-  .export-item-issuer { font-size: 12px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .export-item-name { font-size: 10px; color: var(--text2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .export-confirm {
-    margin-top: 10px; width: 100%; padding: 10px;
-    background: var(--accent); color: #fff; border: none;
-    border-radius: 8px; font-size: 13px; font-weight: 600;
-    cursor: pointer; transition: opacity 0.15s;
-  }
-  .export-confirm:hover { opacity: 0.9; }
-
-  /* HOTP */
-  .btn-hotp-refresh {
-    width: 36px; height: 36px; border-radius: 8px;
-    background: var(--bg3); border: 1px solid var(--border);
-    color: var(--text2); cursor: pointer;
-    display: flex; align-items: center; justify-content: center;
-    transition: all 0.2s; flex-shrink: 0;
-  }
-  .btn-hotp-refresh:hover { border-color: var(--accent); color: var(--accent); transform: rotate(90deg); }
-  .btn-hotp-refresh:active { transform: rotate(180deg); }
-
-  .type-badge {
-    font-size: 9px; font-weight: 700; letter-spacing: 0.05em;
-    padding: 1px 5px; border-radius: 4px;
-    margin-left: 6px; vertical-align: middle;
-  }
-  .type-badge.hotp { background: var(--badge-hotp-bg); color: var(--badge-hotp-text); }
-
-  .type-toggle {
-    display: flex; gap: 4px;
-    background: var(--bg2); border: 1px solid var(--border);
-    border-radius: 8px; padding: 3px;
-  }
-  .type-btn {
-    flex: 1; padding: 6px;
-    background: transparent; border: none;
-    color: var(--text2); cursor: pointer;
-    border-radius: 6px; font-size: 12px; font-weight: 500;
-    transition: all 0.15s; font-family: var(--font);
-  }
-  .type-btn.active { background: var(--bg3); color: var(--text); }
-
-  /* Nav tabs */
-  .nav-tabs {
-    display: flex; gap: 4px;
-    background: var(--bg2); border: 1px solid var(--border);
-    border-radius: 8px; padding: 3px;
-    margin-bottom: 10px;
-  }
-  .nav-btn {
-    flex: 1; padding: 7px;
-    background: transparent; border: none;
-    color: var(--text2); cursor: pointer;
-    border-radius: 6px; font-size: 12px; font-weight: 500;
-    display: flex; align-items: center; justify-content: center; gap: 6px;
-    transition: all 0.15s; font-family: var(--font);
-  }
-  .nav-btn.active { background: var(--bg3); color: var(--text); }
-  .nav-btn:hover:not(.active) { color: var(--text); }
-
-  /* Passkey cards */
-  .passkey-date { font-size: 10px; color: var(--text2); white-space: nowrap; }
-
-  /* Push settings */
-  .push-status {
-    display: flex; flex-direction: column; gap: 8px;
-    background: var(--bg2); border: 1px solid var(--border);
-    border-radius: var(--radius); padding: 12px;
-  }
-  .push-status-row {
-    display: flex; justify-content: space-between; align-items: center;
-    font-size: 12px;
-  }
-  .push-label { color: var(--text2); }
-  .push-value { color: var(--text); font-weight: 500; }
-
-  /* Account Cards */
-  .accounts-list { display: flex; flex-direction: column; gap: 8px; }
-
-  .account-card {
-    display: flex; align-items: center; justify-content: space-between;
-    background: var(--bg2); border: 1px solid var(--border);
-    border-radius: var(--radius); padding: 12px 14px;
-    transition: border-color 0.2s, background 0.2s;
-    cursor: pointer;
-  }
-  .account-card:hover { border-color: var(--card-hover-border); background: var(--bg3); }
-
-  .card-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
-  .avatar {
-    width: 38px; height: 38px; border-radius: 10px;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 12px; font-weight: 700; color: #fff;
-    flex-shrink: 0; letter-spacing: 0.05em;
-  }
-  .card-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-  .card-issuer {
-    font-size: 12px; font-weight: 600; color: var(--text);
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }
-  .card-name {
-    font-size: 11px; color: var(--text2);
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }
-
-  .card-right {
-    display: flex; align-items: center; gap: 10px;
-    flex-shrink: 0;
-  }
-
-  .timer-ring { flex-shrink: 0; }
-
-  .btn-copy {
-    font-family: var(--font-mono); font-size: 17px; font-weight: 700;
-    color: var(--accent); background: transparent;
-    border: none; cursor: pointer; letter-spacing: 2px;
-    padding: 4px 6px; border-radius: 6px;
-    transition: background 0.15s, color 0.15s;
-    white-space: nowrap;
-  }
-  .btn-copy:hover { background: var(--copy-hover-bg); }
-  .btn-copy.copied { color: #fff; background: var(--accent); }
-  .btn-copy.urgent { color: var(--danger); animation: pulse 0.5s ease infinite alternate; }
-
-  @keyframes pulse { from { opacity: 1; } to { opacity: 0.5; } }
-
-  .card-actions {
-    display: flex; flex-direction: column; gap: 3px;
-    opacity: 0; transition: opacity 0.2s;
-  }
-  .account-card:hover .card-actions { opacity: 1; }
-
-  .btn-icon {
-    width: 24px; height: 24px; border-radius: 5px;
-    background: transparent; border: 1px solid var(--border);
-    color: var(--text2); cursor: pointer;
-    display: flex; align-items: center; justify-content: center;
-    transition: all 0.15s;
-  }
-  .btn-icon:hover { color: var(--text); background: var(--bg3); }
-  .btn-delete:hover { color: var(--danger); border-color: var(--danger); }
-
-  /* Empty state */
-  .empty {
-    display: flex; flex-direction: column; align-items: center;
-    justify-content: center; padding: 60px 20px; gap: 12px;
-    text-align: center;
-  }
-  .empty-icon { color: var(--text2); opacity: 0.4; }
-  .empty-title { font-size: 14px; font-weight: 600; color: var(--text2); }
-  .empty-sub { font-size: 12px; color: var(--text2); opacity: 0.7; }
-
-  /* Form */
-  .form-header {
-    display: flex; align-items: center; gap: 10px;
-    margin-bottom: 16px;
-  }
-  .btn-back {
-    width: 32px; height: 32px; border-radius: 8px;
-    background: var(--bg2); border: 1px solid var(--border);
-    color: var(--text2); cursor: pointer;
-    display: flex; align-items: center; justify-content: center;
-    transition: all 0.15s;
-  }
-  .btn-back:hover { color: var(--text); border-color: var(--accent); }
-  .form-title { font-size: 15px; font-weight: 600; }
-
-  .form-tabs {
-    display: flex; gap: 4px;
-    background: var(--bg2); border: 1px solid var(--border);
-    border-radius: 8px; padding: 3px;
-    margin-bottom: 14px;
-  }
-  .tab-btn {
-    flex: 1; padding: 6px;
-    background: transparent; border: none;
-    color: var(--text2); cursor: pointer;
-    border-radius: 6px; font-size: 12px; font-weight: 500;
-    transition: all 0.15s; font-family: var(--font);
-  }
-  .tab-btn.active { background: var(--bg3); color: var(--text); }
-
-  .tab-content { display: flex; flex-direction: column; gap: 12px; }
-  .tab-content.hidden { display: none; }
-
-  .form-group { display: flex; flex-direction: column; gap: 5px; }
-  .form-row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
-
-  label { font-size: 11px; font-weight: 600; color: var(--text2); letter-spacing: 0.05em; text-transform: uppercase; }
-
-  input[type=text], input[type=number], input[type=password], textarea, select {
-    padding: 9px 11px;
-    background: var(--bg2); border: 1px solid var(--border);
-    border-radius: 8px; color: var(--text);
-    font-size: 12px; outline: none;
-    font-family: var(--font);
-    transition: border-color 0.2s;
-    width: 100%;
-  }
-  input:focus, textarea:focus, select:focus { border-color: var(--accent); }
-  textarea { resize: vertical; min-height: 80px; }
-  select { cursor: pointer; }
-  .mono { font-family: var(--font-mono); letter-spacing: 0.08em; }
-
-  /* Issuer combo */
-  .issuer-combo { display: flex; flex-direction: column; gap: 6px; }
-  .issuer-chips { display: flex; flex-wrap: wrap; gap: 5px; }
-  .issuer-chip {
-    padding: 4px 10px; border-radius: 6px;
-    background: var(--bg3); border: 1px solid var(--border);
-    color: var(--text2); cursor: pointer;
-    font-size: 11px; font-weight: 500; font-family: var(--font);
-    transition: all 0.15s;
-  }
-  .issuer-chip:hover { border-color: var(--accent); color: var(--text); }
-  .issuer-chip.active { background: var(--accent); border-color: var(--accent); color: #fff; }
-
-  .secret-wrap { position: relative; display: flex; }
-  .secret-wrap input { padding-right: 38px; }
-  .btn-gen {
-    position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
-    width: 24px; height: 24px; border-radius: 5px;
-    background: transparent; border: none;
-    color: var(--text2); cursor: pointer;
-    display: flex; align-items: center; justify-content: center;
-    transition: color 0.15s;
-  }
-  .btn-gen:hover { color: var(--accent); }
-
-  .field-hint { font-size: 10px; color: var(--text2); }
-  .hint-ok { color: var(--accent); }
-  .hint-err { color: var(--danger); }
-
-  .btn-submit {
-    width: 100%; padding: 11px;
-    background: var(--accent); border: none;
-    border-radius: 8px; color: #fff;
-    font-size: 13px; font-weight: 600;
-    cursor: pointer; transition: background 0.15s, transform 0.1s;
-    font-family: var(--font);
-    margin-top: 4px;
-  }
-  .btn-submit:hover { background: var(--accent2); }
-  .btn-submit:active { transform: scale(0.98); }
-
-  /* Modal */
-  .modal-overlay {
-    position: fixed; inset: 0; z-index: 1000;
-    background: var(--modal-overlay);
-    display: flex; align-items: center; justify-content: center;
-    animation: fadeIn 0.15s ease;
-  }
-  .modal {
-    background: var(--bg2); border-radius: 16px;
-    padding: 20px; max-width: 340px; width: 90%;
-    border: 1px solid var(--border);
-    position: relative;
-    display: flex; flex-direction: column; gap: 12px;
-  }
-  .modal-header {
-    display: flex; align-items: center; justify-content: space-between;
-  }
-  .modal-title { font-size: 14px; font-weight: 600; }
-  .modal-close {
-    width: 26px; height: 26px; border-radius: 6px;
-    background: transparent; border: 1px solid var(--border);
-    color: var(--text2); cursor: pointer; font-size: 12px;
-    display: flex; align-items: center; justify-content: center;
-    transition: all 0.15s;
-  }
-  .modal-close:hover { color: var(--text); border-color: var(--danger); color: var(--danger); }
-  .modal-hint {
-    font-size: 11px; color: var(--text2); text-align: center;
-    margin-top: 10px;
-  }
-  #qr-reader { width: 100%; border-radius: 8px; overflow: hidden; }
-  .qr-image { display: block; margin: 0 auto; border-radius: 8px; width: 256px; height: 256px; }
-  .qr-info {
-    display: flex; flex-direction: column; align-items: center;
-    gap: 2px; margin-top: 12px;
-  }
-  .qr-issuer { font-size: 13px; font-weight: 600; }
-  .qr-name { font-size: 11px; color: var(--text2); }
-  @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
-
-  /* Scan button */
-  .btn-scan {
-    width: 100%; padding: 11px;
-    background: var(--bg3); border: 1px solid var(--border);
-    border-radius: 8px; color: var(--text);
-    font-size: 13px; font-weight: 500;
-    cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px;
-    transition: background 0.15s, border-color 0.15s;
-    font-family: var(--font);
-  }
-  .btn-scan:hover { background: var(--bg2); border-color: var(--accent); color: var(--accent); }
-
-  .scan-divider {
-    display: flex; align-items: center; gap: 12px;
-    margin: 12px 0; color: var(--text2); font-size: 11px;
-  }
-  .scan-divider::before, .scan-divider::after {
-    content: ""; flex: 1; height: 1px; background: var(--border);
-  }
-
-  /* Non-desktop header */
-  .app-header {
-    display: flex; align-items: center;
-    height: 40px; padding: 0 12px;
-    background: var(--bg2);
-    border-bottom: 1px solid var(--border);
-    flex-shrink: 0;
-  }
-  .app-header .titlebar-actions { margin-left: auto; }
-
-  /* Spinner */
-  .spinner {
-    width: 32px; height: 32px;
-    border: 3px solid var(--border);
-    border-top-color: var(--accent);
-    border-radius: 50%;
-    margin: 0 auto;
-    animation: spin 0.8s linear infinite;
-  }
-  @keyframes spin { to { transform: rotate(360deg); } }
-
-  /* Mobile responsive */
-  @media (max-width: 480px) {
-    .shell { border-radius: 0; box-shadow: none; border: none; }
-    .card-actions { opacity: 1; }
-  }
-
-  /* SW update toast */
-  .sw-update-toast {
-    position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
-    display: flex; align-items: center; gap: 12px;
-    padding: 10px 18px; border-radius: 12px; z-index: 99999;
-    background: var(--card-bg, #161b22); color: var(--text, #e6edf3);
-    border: 1px solid var(--border, #30363d);
-    box-shadow: 0 4px 24px rgba(0,0,0,.4);
-    font-size: 14px; animation: sw-toast-in .3s ease;
-  }
-  .sw-update-toast button {
-    background: var(--accent, #58a6ff); color: #fff; border: none;
-    padding: 4px 14px; border-radius: 6px; cursor: pointer; font-size: 13px;
-  }
-  @keyframes sw-toast-in {
-    from { opacity: 0; transform: translateX(-50%) translateY(16px); }
-    to   { opacity: 1; transform: translateX(-50%) translateY(0); }
-  }
-`;
-
-const styleEl = document.createElement("style");
-styleEl.textContent = css;
-document.head.appendChild(styleEl);
-
 // ── Boot ───────────────────────────────────────────────────────────────────
 (async () => {
-  initTheme();
+  const theme = savedTheme();
+  setTheme(theme === "light" || theme === "dark" ? theme : colorScheme.matches ? "light" : "dark");
+  colorScheme.addEventListener("change", (event) => {
+    if (!savedTheme()) setTheme(event.matches ? "light" : "dark");
+  });
+  try {
+    const savedLayout = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (LAYOUT_OPTIONS.some(([value]) => value === savedLayout)) layoutPreference = savedLayout;
+  } catch {}
+  compactViewport.addEventListener("change", applyLayout);
   initLang();
   document.title = t("app.name");
-  await initStore();
-  render();
+  await loadAccounts();
+
+  platform.onAccountDataChange(async () => {
+    const previous = accountState;
+    const protectedBefore = platform.accountStore.isProtected();
+    try {
+      const state = await platform.accountStore.load();
+      if (accountState !== previous) return;
+      applyAccountState(state);
+      if (!previous || platform.accountStore.isProtected() !== protectedBefore) render();
+    } catch (error) {
+      if (error instanceof VaultError && error.reason === "locked") {
+        if (vaultLocked) return;
+        enterVaultLock();
+        render();
+      } else {
+        notify(t("ui.storage.error"), "error");
+      }
+    }
+  });
+  setInterval(() => activePanel?.tick?.(), 250);
+  const checkIdle = () => {
+    if (Date.now() - lastInteraction >= IDLE_TIMEOUT) lockVault();
+  };
+  setInterval(checkIdle, 1000);
+  const recordInteraction = () => {
+    checkIdle();
+    lastInteraction = Date.now();
+  };
+  document.addEventListener("pointerdown", recordInteraction, { capture: true, passive: true });
+  document.addEventListener("keydown", recordInteraction, true);
+  document.addEventListener("visibilitychange", () => {
+    checkIdle();
+    activePanel?.tick?.();
+  });
+  registerOfflineShell();
 
   // Listen for push notification actions from Service Worker
   onPushAction((msg) => {

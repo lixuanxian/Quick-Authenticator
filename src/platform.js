@@ -1,6 +1,8 @@
 // ── Platform Detection & API Dispatch ────────────────────────────────────────
 
 import { startScanner, stopScanner, scanFromImage, scanFromScreen, generateQrDataUrl, generateMigrationQrDataUrls } from "./qr.js";
+import { createAccountStore } from "./account-store.js";
+import { ACCOUNT_STORAGE_KEY } from "./web-backend.js";
 
 const isTauri = typeof window !== 'undefined' && !!window.__TAURI_INTERNALS__;
 const ua = navigator.userAgent.toLowerCase();
@@ -25,9 +27,16 @@ export const platform = {
   generateNewSecret: backend.generateNewSecret,
 
   // Storage
-  initStore: backend.initStore,
-  getAccounts: backend.getAccounts,
-  saveAccounts: backend.saveAccounts,
+  accountStore: createAccountStore({
+    read: backend.readAccountData,
+    write: backend.writeAccountData,
+    locks: navigator.locks,
+  }),
+  onAccountDataChange(listener) {
+    if (!isTauri) window.addEventListener("storage", (event) => {
+      if (event.key === ACCOUNT_STORAGE_KEY || event.key === null) listener();
+    });
+  },
 
   // Clipboard
   copyText: backend.copyText,

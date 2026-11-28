@@ -1,7 +1,30 @@
 import { defineConfig } from "vite";
 import basicSsl from "@vitejs/plugin-basic-ssl";
+import { createHash } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
 
 const host = process.env.TAURI_DEV_HOST || "0.0.0.0";
+
+function offlineShellPlugin() {
+  return {
+    name: "quick-auth-offline-shell",
+    apply: "build",
+    async writeBundle(output, bundle) {
+      const worker = await readFile(new URL("./public/sw.js", import.meta.url), "utf8");
+      const assets = Object.keys(bundle).filter((name) => name.startsWith("assets/")).sort();
+      const prefix = output.dir;
+      const publicShell = ["index.html", "manifest.json", "icons/icon.svg", "icons/192.png", "icons/512.png", "fonts/fonts.css"];
+      const contents = await Promise.all(publicShell.map((name) => readFile(resolve(prefix, name))));
+      const hash = createHash("sha256").update(worker).update(JSON.stringify(assets));
+      for (const file of contents) hash.update(file);
+      const buildId = hash.digest("hex").slice(0, 16);
+      await writeFile(resolve(prefix, "sw.js"), worker
+        .replace("const BUILD_ASSETS = [];", `const BUILD_ASSETS = ${JSON.stringify(assets)};`)
+        .replace("const BUILD_ID = 'local';", `const BUILD_ID = '${buildId}';`));
+    },
+  };
+}
 
 /** Vite plugin: proxy Okta activation API to bypass CORS */
 function oktaProxyPlugin() {
@@ -63,7 +86,7 @@ export default defineConfig(({ mode }) => {
 
   return {
     base: isWeb ? (process.env.VITE_BASE_PATH || '/') : '/',
-    plugins: isWeb ? [basicSsl(), oktaProxyPlugin()] : [],
+    plugins: isWeb ? [basicSsl(), oktaProxyPlugin(), offlineShellPlugin()] : [],
     clearScreen: false,
     server: {
       port: 3020,
@@ -75,7 +98,7 @@ export default defineConfig(({ mode }) => {
         : host
           ? { protocol: "ws", host, port: 3021 }
           : undefined,
-      watch: { ignored: ["**/src-tauri/**"] },
+      watch: { ignored: ["**/src-tauri/**", "**/.local/**"] },
     },
     envPrefix: ["VITE_", "TAURI_ENV_*"],
     build: {
@@ -93,7 +116,6 @@ export default defineConfig(({ mode }) => {
           alias: {
             "@tauri-apps/api/core": "/src/stubs/tauri-stub.js",
             "@tauri-apps/plugin-clipboard-manager": "/src/stubs/tauri-stub.js",
-            "@tauri-apps/plugin-store": "/src/stubs/tauri-stub.js",
             "@tauri-apps/api/window": "/src/stubs/tauri-stub.js",
           },
         }

@@ -1,7 +1,7 @@
 // ── Web Backend (Browser / PWA) ──────────────────────────────────────────────
 // Pure JS implementation of TOTP + storage + clipboard, no Tauri dependency.
 
-const STORAGE_KEY = 'totp_authenticator_accounts';
+export const ACCOUNT_STORAGE_KEY = 'totp_authenticator_accounts';
 const B32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
 // ── Base32 ───────────────────────────────────────────────────────────────────
@@ -64,9 +64,8 @@ async function hotp(secret, counter, digits, algorithm) {
 
 // ── TOTP (RFC 6238) ─────────────────────────────────────────────────────────
 
-async function generateTotpCode(secretB32, period, digits, algorithm) {
+async function generateTotpCode(secretB32, period = 30, digits = 6, algorithm = 'SHA1', now = Math.floor(Date.now() / 1000)) {
   const secret = base32Decode(secretB32);
-  const now = Math.floor(Date.now() / 1000);
   const counter = Math.floor(now / period);
   const code = await hotp(secret, counter, digits, algorithm);
   const remaining = period - (now % period);
@@ -76,23 +75,22 @@ async function generateTotpCode(secretB32, period, digits, algorithm) {
 
 // ── Storage (localStorage) ──────────────────────────────────────────────────
 
-export async function initStore() {
-  // no-op for localStorage
+export async function readAccountData() {
+  const stamp = localStorage.getItem(ACCOUNT_STORAGE_KEY);
+  return { stamp, data: JSON.parse(stamp) };
 }
 
-export async function getAccounts() {
-  const raw = localStorage.getItem(STORAGE_KEY);
-  return raw ? JSON.parse(raw) : [];
-}
-
-export async function saveAccounts(accounts) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(accounts));
+export async function writeAccountData(data, { stamp }) {
+  if (localStorage.getItem(ACCOUNT_STORAGE_KEY) !== stamp) {
+    throw new Error("The account data changed before it could be saved.");
+  }
+  localStorage.setItem(ACCOUNT_STORAGE_KEY, JSON.stringify(data));
 }
 
 // ── TOTP API ────────────────────────────────────────────────────────────────
 
-export async function generateTotp(account) {
-  return generateTotpCode(account.secret, account.period, account.digits, account.algorithm);
+export async function generateTotp(account, now) {
+  return generateTotpCode(account.secret, account.period, account.digits, account.algorithm, now);
 }
 
 export async function generateHotp(account) {
@@ -140,28 +138,37 @@ export async function parseOtpauthUri(uri) {
   }
 
   const params = new URLSearchParams(query);
-  const secret = (params.get('secret') || '').toUpperCase();
+  const secret = (params.get('secret') || '').toUpperCase().replace(/[\s=]/g, '');
   if (!secret) throw new Error('Secret is required');
   if (params.has('issuer')) issuer = params.get('issuer');
+
+  const algorithm = (params.get('algorithm') || 'SHA1').toUpperCase();
+  const digits = Number(params.get('digits') || '6');
+  const period = Number(params.get('period') || '30');
+  const counter = Number(params.get('counter') || '0');
+  if (!['SHA1', 'SHA256', 'SHA512'].includes(algorithm) || !Number.isInteger(digits) || digits < 1 || digits > 10 ||
+      !Number.isSafeInteger(period) || period < 1 || !Number.isSafeInteger(counter) || counter < 0) {
+    throw new Error('Invalid OTP settings');
+  }
+  if (!await validateSecret(secret)) throw new Error('Invalid Base32 secret');
 
   return {
     id: crypto.randomUUID(),
     name,
     issuer,
     secret,
-    algorithm: (params.get('algorithm') || 'SHA1').toUpperCase(),
-    digits: parseInt(params.get('digits') || '6'),
-    period: parseInt(params.get('period') || '30'),
+    algorithm,
+    digits,
+    period,
     account_type: accountType,
-    counter: parseInt(params.get('counter') || '0'),
+    counter,
     icon: null,
   };
 }
 
 export async function validateSecret(secret) {
   try {
-    base32Decode(secret.toUpperCase());
-    return true;
+    return base32Decode(secret).length > 0;
   } catch {
     return false;
   }
@@ -176,7 +183,12 @@ export async function generateNewSecret() {
 // ── Clipboard ───────────────────────────────────────────────────────────────
 
 export async function copyText(text) {
-  await navigator.clipboard.writeText(text);
+  if (typeof text !== 'string' && typeof ClipboardItem === 'function' && navigator.clipboard?.write) {
+    const content = Promise.resolve(text).then((value) => new Blob([value], { type: 'text/plain' }));
+    await navigator.clipboard.write([new ClipboardItem({ 'text/plain': content })]);
+    return;
+  }
+  await navigator.clipboard.writeText(await text);
 }
 
 // ── Window controls (no-op on web) ──────────────────────────────────────────
