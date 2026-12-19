@@ -1,6 +1,6 @@
 [package]
 name = "quick-authenticator"
-version = "1.0.0"
+version = "1.0.3"
 description = "Multi-factor authentication client with OTP codes, passkeys, and push notifications"
 authors = ["sean@kineviz.com"]
 edition = "2021"
